@@ -997,7 +997,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
 
 // matrix loads require 16-byte aligned addresses for float and 8-byte aligned addresses for half and bfloat
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf (Table 2.5)
-static bool ggml_metal_mul_mm_is_aligned(const ggml_tensor * t) {
+bool ggml_metal_mul_mm_is_aligned(const ggml_tensor * t) {
     size_t align = 1;
 
     switch (t->type) {
