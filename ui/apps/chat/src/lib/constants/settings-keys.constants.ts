@@ -29,6 +29,7 @@ export const SETTINGS_KEYS = {
 	EXCLUDE_REASONING_FROM_CONTEXT: 'excludeReasoningFromContext',
 	FREQUENCY_PENALTY: 'frequency_penalty',
 	GROUP_MODELS_BY_FAMILY: 'groupModelsByFamily',
+	KEEP_CACHE_THINKING_OFF: 'keepCacheThinkingOff',
 	LIVE_MARKDOWN_PREVIEW: 'liveMarkdownPreview',
 	MAX_TOKENS: 'max_tokens',
 	MCP_REQUEST_TIMEOUT_SECONDS: 'mcpRequestTimeoutSeconds',
