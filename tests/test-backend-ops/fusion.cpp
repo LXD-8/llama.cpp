@@ -4811,6 +4811,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                               "permuted_view"}) {
         test_cases.emplace_back(new test_epilogue_alias(mode));
     }
+    // SWIGLU whose result is only read by the following matmul (FFN down projection)
+    for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K}) {
+        test_cases.emplace_back(new test_glu_mul_mat(type_a, 256, 448,  1024));
+        test_cases.emplace_back(new test_glu_mul_mat(type_a, 256, 1024, 1024));
+        test_cases.emplace_back(new test_glu_mul_mat(type_a, 64,  16,   1024));
+    }
     // BF16 mat-vec with short rows and the fused bias written in place (x_bias == dst)
     test_cases.emplace_back(new test_mul_mat_add(GGML_TYPE_BF16, 1000, 1, 256, MUL_MAT_ADD_RES_INPLACE));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3));
