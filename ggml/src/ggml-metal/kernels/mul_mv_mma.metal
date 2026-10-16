@@ -772,5 +772,6 @@ MUL_MV_MMA_GEN("iq1_m",   block_iq1_m,   QK_NL, dequantize_iq1_m)
 MUL_MV_MMA_GEN("iq4_nl",  block_iq4_nl,  2,     dequantize_iq4_nl)
 MUL_MV_MMA_GEN("iq4_xs",  block_iq4_xs,  QK_NL, dequantize_iq4_xs)
 MUL_MV_MMA_GEN("tq2_0",   block_tq2_0,   QK_NL, dequantize_tq2_0)
+MUL_MV_MMA_GEN("tq1_0",   block_tq1_0,   QK_NL, dequantize_tq1_0)
 
 #undef MUL_MV_MMA_GEN

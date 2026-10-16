@@ -450,6 +450,33 @@ void dequantize_nvfp4_t4(device const block_nvfp4 * xb, short il, thread type4 &
     reg[3] = d * kvalues_mxfp4_f[(q[3] >> shr) & 0x0F];
 }
 
+// TQ1_0: base-3 digits as in the CPU reference, digit n of a byte b is ((uint8_t) (b*3^n)*3) >> 8; il selects 16 values
+template <typename type4x4>
+void dequantize_tq1_0(device const block_tq1_0 * xb, short il, thread type4x4 & reg) {
+    const float d = xb->d;
+
+    constexpr uchar pow3[5] = {1, 3, 9, 27, 81};
+
+    float4x4 reg_f;
+
+    if (il < 15) {
+        device const uchar * q = il < 10 ? xb->qs + 16*(il%2) : xb->qs + 32;
+        const uchar p = pow3[il < 10 ? il/2 : il - 10];
+
+        for (int i = 0; i < 16; ++i) {
+            const uchar t = q[i]*p;
+            reg_f[i/4][i%4] = (float) ((((ushort) t*3) >> 8) - 1)*d;
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            const uchar t = xb->qh[i%4]*pow3[i/4];
+            reg_f[i/4][i%4] = (float) ((((ushort) t*3) >> 8) - 1)*d;
+        }
+    }
+
+    reg = (type4x4) reg_f;
+}
+
 template <typename type4x4>
 void dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg) {
     const float d = xb->d;
