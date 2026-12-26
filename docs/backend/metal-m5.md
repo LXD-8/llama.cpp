@@ -2,7 +2,7 @@
 
 [English](#llamacpp-metal-optimizations-for-apple-m5-nax-for-every-model-and-weight-format) | [中文](#apple-m5nax上的-llamacpp-metal-优化面向各种模型与量化格式)
 
-This project optimizes the Metal backend of llama.cpp on Apple M5, with the goal that every kind of model (dense, MoE, different attention structures) and every weight format runs close to the hardware limit of the machine. It covers prompt processing (prefill), decode, speculative decoding (MTP / DFlash), concurrency, short prompts, start-up and the multi-turn conversation cache. All changes are based on upstream `master` at `80d05b1e63` (767 commits after 28148b5f06): 23 code commits — 22 performance changes, one per change (H3, H5 and H3b are one commit), plus the zero-budget fallback of S1 — each performance change can be switched off on its own.
+This project optimizes the Metal backend of llama.cpp on Apple M5, with the goal that every kind of model (dense, MoE, different attention structures) and every weight format runs close to the hardware limit of the machine. It covers prompt processing (prefill), decode, speculative decoding (MTP / DFlash), concurrency, short prompts, start-up and the multi-turn conversation cache. All changes are based on upstream `master` at `525dba5653` (940 commits after 28148b5f06): 23 code commits — 22 performance changes, one per change (H3, H5 and H3b are one commit), plus the zero-budget fallback of S1 — each performance change can be switched off on its own.
 
 The table compares all changes on with upstream and oMLX (M5 Max, full power, server end to end, streaming client, temperature 0; oMLX with its INT8 prefill on, KV quantization off on both sides):
 
@@ -13,7 +13,7 @@ The table compares all changes on with upstream and oMLX (M5 Max, full power, se
 
 The "speculative decode" column: Qwen uses the MTP head inside the model file (`--spec-type draft-mtp --spec-draft-n-max 3`), gemma the DFlash draft model from the same ggml-org repository (`--spec-type draft-dflash`); oMLX uses the models' own MTP heads for both.
 
-Scope: 23 code commits, 33 files, +3210 / -126 (the 22 performance changes account for +3152 / -123). 21 are in the engine (mostly `ggml/src/ggml-metal/`, one line in `common/`, test cases added under `tests/test-backend-ops/`), 2 in the built-in Web UI (`tools/ui`, the interface of Llama.app; S1 and its zero-budget fallback, the latter also touching `common/chat` and the server). The NAX kernels are only used on devices with the Metal tensor API (by default M5 / A19 and newer); other devices keep the upstream paths. Except for formats that have no switch of their own (NVFP4 / TQ1_0), every engine change can be switched off with an environment variable for A/B testing.
+Scope: 23 code commits, 33 files, +3255 / -127 (the 22 performance changes account for +3199 / -126). 21 are in the engine (mostly `ggml/src/ggml-metal/`, one line in `common/`, test cases added under `tests/test-backend-ops/`), 2 in the built-in Web UI (`tools/ui`, the interface of Llama.app; S1 and its zero-budget fallback, the latter also touching `common/chat` and the server). The NAX kernels are only used on devices with the Metal tensor API (by default M5 / A19 and newer); other devices keep the upstream paths. Except for formats that have no switch of their own (NVFP4 / TQ1_0), every engine change can be switched off with an environment variable for A/B testing.
 
 Models measured end to end against upstream and oMLX: Qwen3.8-27B Q5_K_M (dense, GDN + full attention, q5_K / q6_K) and gemma-4-26B-A4B Q4_0 (MoE, 8 of 128 experts, with head size 512 global attention layers). Measured against upstream with llama-bench (section 3.3): Qwen3.6-35B-A3B Q4_K_M (MoE, 8 of 256 experts, GDN + full attention), Qwen3.8-Flash-Next UD-IQ4_XS (MoE, 10 of 512 experts, GDN + full attention, 12 query heads per KV head; iq3_xxs / iq4_xs / q5_0 / iq4_nl experts) and gemma-4-31B Q4_0 (dense, with head size 512 global attention layers). The other weight formats were checked numerically with `test-backend-ops` and timed at kernel level on synthetic weights (section 7).
 
@@ -64,33 +64,33 @@ Decode is bandwidth bound: for example Qwen3.8-27B Q5_K_M reads 18.34 GB of weig
 
 ## 2. Changes
 
-In branch order, one commit per change (H3, H5 and H3b are one commit). The "Formats" column says which weight formats a mat-mul change applies to; the other changes do not depend on the weight format. S1's zero-budget fallback is a separate follow-up commit, `deef4a20f3ff`, and is not a performance change of its own, so it is not listed here.
+In branch order, one commit per change (H3, H5 and H3b are one commit). The "Formats" column says which weight formats a mat-mul change applies to; the other changes do not depend on the weight format. S1's zero-budget fallback is a separate follow-up commit, `5d1fbb1a9233`, and is not a performance change of its own, so it is not listed here.
 
 | # | Commit | Change | Lines | Formats | Switch |
 |---|---|---|---|---|---|
-| A1 | `3d24de27955d` | Register-resident NAX flash attention (prefill, head size 128 / 256 / 512) | +460 / -11 | - (F16 K/V) | `GGML_METAL_FA_NAX_DISABLE` |
-| A2 | `90d6c4348036` | f32 -> f16 activation conversion before the tensor mul_mm | +143 / -7 | F16 and quantized | `GGML_METAL_MM_F16_ACT_DISABLE` |
-| A3 | `7c3533783c87` | Dequant to f16 + register-resident NAX mat-mat, split-K for long K (>= 1024 rows) | +414 / -4 | F16 + 25 quantized formats | `GGML_METAL_MM_NAX_DISABLE` |
-| A4 | `0d394b9e910c` | Gated delta net with 4 lanes per state row | +214 / -2 | - | `GGML_METAL_GDN_R8_DISABLE` |
-| I8 | `c1ec3d743c75` | int8 NAX mat-mat (one scale per 128 columns, Walsh-Hadamard transform before quantizing) | +276 / -7 | 25 quantized formats | `GGML_METAL_MM_I8_DISABLE` |
-| A5 | `fa9b084bfdf1` | SWIGLU fused into the NAX mat-mat that consumes it | +220 / -7 | as A3 | `GGML_METAL_GLU_MM_DISABLE` |
-| S1 | `8ab9cbb6c98e` | Keep the conversation cache when thinking is turned off (Web UI) | +12 / -1 | - | UI setting |
-| S2-a | `0daf7593d8cb` | Do not zero-fill fresh KV / recurrent-state buffers at load | +45 / -1 | - | `GGML_METAL_CLEAR_SKIP_DISABLE` |
-| K3 | `13afa6fdfc62` | Cross-row mat-vec for 2-3 rows | +322 / -1 | q4_K (2-3 rows), q5_K (2 rows) | `GGML_METAL_MV_XR_DISABLE` |
-| S2-c | `30a0e399e555` | First residency request of fresh buffers in the background | +46 / -5 | - | `GGML_METAL_RSET_ASYNC_DISABLE` |
-| A2 gate | `307eafcd3ac5` | f16 activation conversion only from 128 rows and 4 GFLOP | +16 / -1 | as A2 | `GGML_METAL_MM_F16_ACT_ROWS_128_DISABLE` |
-| H4 | `320fe3cefc85` | NAX few-row mat-mat for 2-64 rows | +415 / -10 | all formats of the few-row kernel, row ranges per format in section 7 | `GGML_METAL_MV_NAX_DISABLE` |
-| M1 | `36100d17e228` | MoE mat-mat (MUL_MAT_ID) from 16 tokens (was 32) | +11 / -8 | all formats | `GGML_METAL_MM_ID_MIN16_DISABLE` |
-| M2 | `00500e2e3c9a` | MoE mat-mat tiles of 64 entries (when the experts get >= 32 entries on average) | +91 / -132 | all formats | `GGML_METAL_MM_ID_WIDE_DISABLE` |
-| A6 | `313637290b7b` | NAX flash attention for a BF16 K/V cache (prefill and GQA, converted to f16 in registers) | +36 / -17 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
-| A8 | `df3766e233b8` | NAX mat-mat for BF16 weights (from 1024 rows) | +48 / -24 | BF16 | `GGML_METAL_MM_NAX_BF16_DISABLE` |
-| A7 | `a7a5b3fa0566` | NAX flash attention for the MLA head sizes 192/128 and 576/512 | +28 / -18 | MLA | `GGML_METAL_FA_NAX_MLA_DISABLE` |
-| A9 | `f3230df9b077` | TQ1_0 in this branch's MMA / NAX / few-row kernels and Metal GET_ROWS, NVFP4 in its own NAX/few-row paths (standard TQ1_0 paths now come from upstream #35093, NVFP4 from #32825) | +149 / -6 | TQ1_0, NVFP4 | - (no switch of its own) |
-| A3b | `84abf62703fc` | int8 NAX mat-mat from 448 rows | +12 / -8 | the quantized formats of the int8 path | `GGML_METAL_MM_NAX_MIN_ROWS` |
-| A5b | `370376c53499` | The fused GLU writes the activations into the mat-mat result (memory race fix) | +16 / -24 | as A3 | `GGML_METAL_GLU_MM_DISABLE` |
-| A10 | `9a712f6389c1` | BF16 prefill attention at head size 512 / 576 (more than 32 queries) yields to the tensor kernel | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
-| H3 / H5 / H3b | `4e3712acf671` | One commit. H3: query heads that share a KV head packed into one NAX attention tile (decode, speculative verify; head size 128-512). H5: the same for quantized K/V caches. H3b: up to 8 tiles of 16 rows, row blocks, runtime KV split count. Also reads K/V through the `kv_rows` lists (section 6.5) | +526 / -56 | - (F16 / BF16 K/V); q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl caches | `GGML_METAL_FA_GQA_DISABLE`, `GGML_METAL_FA_GQA_Q_DISABLE` |
-| | | **Total** | **+3403 / -122** | | |
+| A1 | `c9dc4bdc3627` | Register-resident NAX flash attention (prefill, head size 128 / 256 / 512) | +460 / -11 | - (F16 K/V) | `GGML_METAL_FA_NAX_DISABLE` |
+| A2 | `e6ae6e8ebdf1` | f32 -> f16 activation conversion before the tensor mul_mm | +153 / -7 | F16 and quantized | `GGML_METAL_MM_F16_ACT_DISABLE` |
+| A3 | `1ff527f7a0d8` | Dequant to f16 + register-resident NAX mat-mat, split-K for long K (>= 1024 rows) | +419 / -3 | F16 + 25 quantized formats | `GGML_METAL_MM_NAX_DISABLE` |
+| A4 | `f486108c8dba` | Gated delta net with 4 lanes per state row | +214 / -2 | - | `GGML_METAL_GDN_R8_DISABLE` |
+| I8 | `ab0a6ac3fab0` | int8 NAX mat-mat (one scale per 128 columns, Walsh-Hadamard transform before quantizing) | +276 / -7 | 25 quantized formats | `GGML_METAL_MM_I8_DISABLE` |
+| A5 | `b6f5553fec73` | SWIGLU fused into the NAX mat-mat that consumes it | +233 / -7 | as A3 | `GGML_METAL_GLU_MM_DISABLE` |
+| S1 | `c7c2838cf9fb` | Keep the conversation cache when thinking is turned off (Web UI) | +12 / -1 | - | UI setting |
+| S2-a | `2473003ae44e` | Do not zero-fill fresh KV / recurrent-state buffers at load | +47 / -1 | - | `GGML_METAL_CLEAR_SKIP_DISABLE` |
+| K3 | `7c15599740e3` | Cross-row mat-vec for 2-3 rows | +324 / -1 | q4_K (2-3 rows), q5_K (2 rows) | `GGML_METAL_MV_XR_DISABLE` |
+| S2-c | `ed426d126fea` | First residency request of fresh buffers in the background | +46 / -5 | - | `GGML_METAL_RSET_ASYNC_DISABLE` |
+| A2 gate | `ad7b3cc5e989` | f16 activation conversion only from 128 rows and 4 GFLOP | +16 / -1 | as A2 | `GGML_METAL_MM_F16_ACT_ROWS_128_DISABLE` |
+| H4 | `9f84a1c285a1` | NAX few-row mat-mat for 2-64 rows | +427 / -10 | all formats of the few-row kernel, row ranges per format in section 7 | `GGML_METAL_MV_NAX_DISABLE` |
+| M1 | `386abe1bda36` | MoE mat-mat (MUL_MAT_ID) from 16 tokens (was 32) | +11 / -8 | all formats | `GGML_METAL_MM_ID_MIN16_DISABLE` |
+| M2 | `261214f72bc7` | MoE mat-mat tiles of 64 entries (when the experts get >= 32 entries on average) | +91 / -132 | all formats | `GGML_METAL_MM_ID_WIDE_DISABLE` |
+| A6 | `a6d99b32edc3` | NAX flash attention for a BF16 K/V cache (prefill and GQA, converted to f16 in registers) | +40 / -17 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
+| A8 | `02b959b61523` | NAX mat-mat for BF16 weights (from 1024 rows) | +48 / -24 | BF16 | `GGML_METAL_MM_NAX_BF16_DISABLE` |
+| A7 | `04be995bf834` | NAX flash attention for the MLA head sizes 192/128 and 576/512 | +28 / -18 | MLA | `GGML_METAL_FA_NAX_MLA_DISABLE` |
+| A9 | `cd7a3fff864e` | TQ1_0 in this branch's MMA / NAX / few-row kernels and Metal GET_ROWS, NVFP4 in its own NAX/few-row paths (standard TQ1_0 paths now come from upstream #35093, NVFP4 from #32825) | +12 / -4 | TQ1_0, NVFP4 | - (no switch of its own) |
+| A3b | `588344d324bb` | int8 NAX mat-mat from 448 rows | +12 / -8 | the quantized formats of the int8 path | `GGML_METAL_MM_NAX_MIN_ROWS` |
+| A5b | `9e548d899aec` | The fused GLU writes the activations into the mat-mat result (memory race fix) | +14 / -26 | as A3 | `GGML_METAL_GLU_MM_DISABLE` |
+| A10 | `683ce8365b73` | BF16 prefill attention at head size 512 / 576 (more than 32 queries) yields to the tensor kernel | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
+| H3 / H5 / H3b | `63e30c7c2922` | One commit. H3: query heads that share a KV head packed into one NAX attention tile (decode, speculative verify; head size 128-512). H5: the same for quantized K/V caches. H3b: up to 8 tiles of 16 rows, row blocks, runtime KV split count. Also reads K/V through the `kv_rows` lists (section 6.5) | +536 / -56 | - (F16 / BF16 K/V); q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl caches | `GGML_METAL_FA_GQA_DISABLE`, `GGML_METAL_FA_GQA_Q_DISABLE` |
+| | | **Total** | **+3255 / -127** | | |
 
 ## 3. Outcome
 
@@ -220,7 +220,7 @@ pp16 / pp24 are steps of the size of a speculative verify or a short prompt. Dec
 - **MoE thresholds on real routing.** Synthetic MoE weights use uniform random routing, which spreads the entries evenly over the experts; real routing does not. The format coverage of M1 / M2 comes from the synthetic sweeps, but their thresholds are confirmed on real models: on the Qwen expert shapes M1 looks slower with uniform routing at 16-24 tokens, while on both Qwen MoE models it is faster (section 6.2).
 - **Accuracy gate.** For every model the KL divergence to the full upstream logits is measured (paired per token, far more sensitive than perplexity), with the difference between upstream's own `-fa on` and `-fa off` as the reference for an ordinary numerical difference; a lossy change is either brought close to that reference or its cost is stated and it can be switched off on its own (section 9).
 - **Fixed prompts.** Speculative decoding speed depends on how many drafts the generated text accepts; end-to-end comparisons of single changes use fixed prompts and compare times only after checking that the output text is identical.
-- **Upstream check.** Earlier rounds were rebuilt and re-measured on upstream `master`; this document is based on `80d05b1e63` (767 commits after 28148b5f06). Sections 3.1, 3.2 and 6.1-6.5 were measured on `67107ac34f`, section 3.3 and the M2 threshold data on `18ab62a8ec`; no upstream commit since those measurements changes a kernel measured here (the Metal changes in between are a GROUP_NORM fix, a Top-K determinism change, an out-of-bounds guard in the vector FA path, a TRI select fix, an out-of-bounds guard in the SOLVE_TRI kernel, and the MUL_MAT src1 precision gating (a support check only, the kernels are unchanged), and a new CONV_2D implicit-GEMM kernel, then a tensor-API CONV_2D kernel with split-K and an `NSMakeRange` fix in the buffer clear path; the CONV_2D work is a different op and the blit fix changes no measured kernel). Since then #32300 changes only which norm-chain MUL/ADD fusions are emitted, not a measured kernel. In the 91 commits up to `28148b5f06`, #33034 spreads the short mat-vec lanes (K < 32) over src1 rows, #32942 reserves the top-k scratch only for short rows, #32947 commits the graph in chunks from one command buffer thread and #33050 reverts the iPhone command-buffer increase; none of them changes a kernel measured here. In the 61 commits up to `115deee8ec`, #28898 adds the weight-scale epilogue of MUL_MAT / MUL_MAT_ID (a separate pass on the f32 result, so it keeps the GLU fusion off scaled weights), #33175 makes the concurrency check of a fused group cover every node, #33217 makes the ADD-chain fusion independent of the batch size and #32533 adds a BF16 src1 support check; no measured kernel changes.
+- **Upstream check.** Earlier rounds were rebuilt and re-measured on upstream `master`; this document is based on `525dba5653` (940 commits after 28148b5f06). Sections 3.1, 3.2 and 6.1-6.5 were measured on `67107ac34f`, section 3.3 and the M2 threshold data on `18ab62a8ec`; no upstream commit since those measurements changes a kernel measured here (the Metal changes in between are a GROUP_NORM fix, a Top-K determinism change, an out-of-bounds guard in the vector FA path, a TRI select fix, an out-of-bounds guard in the SOLVE_TRI kernel, and the MUL_MAT src1 precision gating (a support check only, the kernels are unchanged), and a new CONV_2D implicit-GEMM kernel, then a tensor-API CONV_2D kernel with split-K and an `NSMakeRange` fix in the buffer clear path; the CONV_2D work is a different op and the blit fix changes no measured kernel). Since then #32300 changes only which norm-chain MUL/ADD fusions are emitted, not a measured kernel. In the 91 commits up to `28148b5f06`, #33034 spreads the short mat-vec lanes (K < 32) over src1 rows, #32942 reserves the top-k scratch only for short rows, #32947 commits the graph in chunks from one command buffer thread and #33050 reverts the iPhone command-buffer increase; none of them changes a kernel measured here. In the 61 commits up to `115deee8ec`, #28898 adds the weight-scale epilogue of MUL_MAT / MUL_MAT_ID (a separate pass on the f32 result, so it keeps the GLU fusion off scaled weights), #33175 makes the concurrency check of a fused group cover every node, #33217 makes the ADD-chain fusion independent of the batch size and #32533 adds a BF16 src1 support check; no measured kernel changes.
 
 **Rebase check (b12257).** The branch was rebased from b12229 to `17701e48d7` (b12257, 28 upstream commits) and checked commit by commit: none of the upstream changes duplicates or replaces one of the 22 changes, and none makes one unnecessary, so no change was removed. The 28 commits contain no Metal change; the only overlap is in the Web UI settings lists (both sides add keys/entries) and `tests/test-backend-ops.cpp` (both sides add cases), where the merge keeps both. The benchmark numbers below were not re-run for this rebase.
 
@@ -292,6 +292,18 @@ The test suite was split by `ef5421c58d` #35075: `tests/test-backend-ops.cpp` be
 The remaining 111 upstream commits are other backends, model/vocab/mtmd support, server/CLI, UI and CI; none duplicates or makes unnecessary any of the other retained optimizations. In particular, #26460 (re-create the KV cache when flash attention resolves to disabled) is an internal layout fix and is complementary to S2-a, not a replacement; #34318 (`--moe-cache-fit`) is opt-in and does not touch our flags. #35112 retires four display settings (`alwaysShowMessageStats`, `fullHeightBlocks`, `renderThinkingAsMarkdown`, `renderUserContentAsMarkdown`) but keeps `keepCacheThinkingOff` and its registry entry; the retired-keys migration does not touch it. `common/chat.*` is unchanged in this range and the `/props` `chat_template_caps.supports_reasoning_budget` probe of S1-fallback still works: server code still requires thinking end tags for a reasoning budget, and `server_context::get_meta()` remains the `/props` path. `tests/test-backend-ops` was not run; the incremental Metal build of `llama-cli` and `llama-server` passes and the split `test-backend-ops` target compiles (compile only).
 
 Llama-macOS is already at its upstream `main` HEAD `2906a403ef` (0 behind, no local commits, clean), so there is nothing to rebase or push there. Its engine contract still holds: `llama serve`, `llama fit-params` and `llama version`, every flag it passes, the 11 preset keys, `/models` routes and `status.value`/`status.failed` fields, the `version` output format and the preset rejection message are unchanged. #34350 (`llama serve` service mode) keeps the foreground preset-router path when no model argument is passed, which is how the app launches it; #166's launch-credential authentication remains. No app source change is required. The pre-existing non-blocking note remains: the app's quant-name table does not know PTQ1_0 and displays it as TQ1_0; TQ1_0 itself is already in the table and this round does not support PTQ1_0 in Metal, so this is left as a follow-up.
+
+**Rebase check (525dba5653).** The branch was rebased from `80d05b1e63` to `525dba5653` (173 upstream commits, to tag b13719; 940 commits after `28148b5f06`) and checked commit by commit. No upstream change duplicates or replaces one of the 22 performance changes or the zero-budget fallback of S1, so no optimization was removed and the branch still has the same 23 code commits (33 commits with the 10 documentation commits). Four upstream changes required adapting our code, all folded into the relevant optimization commits:
+
+- #35659 (`0dc183905788`) turns misaligned `mul_mm` / `mul_mm_id` matrix loads into a guarded element-wise fallback (`ggml_metal_mul_mm_is_aligned`, `bc_inp`). A2 (`e6ae6e8ebdf1`) and M1 keep the upstream alignment condition and drop the comments upstream deleted. A3 (`1ff527f7a0d8a`) and H4 (`9f84a1c285a1`) now also require `ggml_metal_mul_mm_is_aligned(src0)` before taking their custom NAX mat-mat / few-row kernels, because those bypass the generic pipeline; unaligned views stay on the generic element-wise path. The helper is exported from `ggml-metal-device.h` for the shared selection code. M2 uses the generic `mul_mm_id` pipeline and inherits the guard. The same audit covers the internal buffers: the extra f16 / int8 buffers now start at `GGML_PAD(ggml_nbytes(op), 32)` through `ggml_metal_op_mul_mat_extra_offset` (the F32 result can have an odd element count and leave them only 4-byte aligned); A2 allocates the padding, and A3 and I8 (`ab0a6ac3fab0`) offset the dequantized weights and the int8 operands from it. A5 (`b6f5553fec73`) also requires both gate and up data pointers to be 16-byte aligned for its int8 fused reads, and H4 requires `src1->data` to be 16-byte aligned for its float4 activation loads.
+- #35077 (`4aec11771dac`) wraps the upstream BF16 tensor FA instances in `#if defined(GGML_METAL_HAS_BF16)`. A6 (`a6d99b32edc3`) and H3 (`63e30c7c2922`) now guard the bfloat `fa_nax_kv4` overload, the `fa_nax_kv_is_q` trait and every NAX / GQA bfloat instance the same way, so `fa_tensor.metal` compiles and the Metal backend initializes where BF16 is disabled (Llama-macOS sets `GGML_METAL_BF16_DISABLE=1` on macOS older than 26). H3 still adds the GQA bfloat dk512 / dk576 instances back after A10, now inside the guard; A10 still keeps BF16 head size >= 512 prefill on the tensor kernel.
+- #34944 (`fea8bb72b5dc`) makes `GGML_OP_GLU` eligible for in-place allocation. The existing Metal alloc dep keeps gate and up alive until the fused GLU + MUL_MAT, so the fused fast path still has its own result buffer; in addition A5 now checks in FULL mode that the GLU result does not alias either input, and otherwise falls back to the generic GLU and matmul. A5b's placement of the activations in the GLU result buffer is unchanged.
+- #34174 (`20dfac56581d`) adds the opt-in mapped-file sparse KV cache (`--kv-offload-dir`), whose clear truncates the file to zero. S2-a (`2473003ae44e`) keeps `llama_memory_clear(..., true)` when `params.kv_offload_dir` is set and only skips the wipe (`false`) for the other caches, so the warmup K/V of the mapped file follow the upstream zero-fill contract.
+
+The replay stopped on A2 and M1 (both next to #35659's deleted comments and alignment helper), and the folded guards and offset helper met adjacent conflicts in device.h, ops.h, ops.cpp, ggml-metal.cpp and fa_tensor.metal (A3, A8, A3b, A7, A10 and H3); all were resolved keeping both the upstream semantics and our guards. A7, A8 and A10 keep their own logic; only the placement around the BF16 guard changed. The remaining overlaps do not require a change: the #35332 (`12e4ac331a5de`) chat parser refactor keeps `thinking_end_tags` and the `common_chat_templates_apply` probe used by S1's `/props` fallback; #35675 removes the Default reasoning option from the UI, but `resolveReasoningEffort` still returns OFF for OFF and the `keepCacheThinkingOff` path and zero-budget fallback remain applicable; #35777 only resets the completion id in the chat store; #34944's CUDA part only changes fusion allocation and #26468 (softmax sweeps) is CPU-only, so neither changes a measured Metal kernel. The other upstream commits are other backends, models / vocab / mtmd, server / UI / CI and do not overlap our paths. A white-box `GGML_METAL_MM_F16_ACT_DISABLE=1` / `GGML_METAL_MM_NAX_DISABLE=1` test was not run; the incremental `build-app` build of `llama-cli` and `llama-server` passes, and no test suite, benchmark or Metal shader run was repeated.
+
+Llama-macOS was fast-forwarded from `2906a403ef` to `bfeef47117` (8 upstream commits, 0 local commits, clean), with no rebase needed. The eight commits are the port-owned-service fix, the engine pin raised to b13499, 512k / 1M context tiers, ignore-rule cleanup, accepting extra `fit-params` columns, reporting failed downloads only when unrecoverable, pausing the app-hang check during the launch scan and defaulting chat models to 32k context. Its engine pin is b13499 (already an ancestor of `525dba5653`) and its floor is b11930; the rebased engine is b13719 and the app only compares against the target and floor lower bounds. Every flag it passes (`--models-preset`, `--models-max`, `--models-memory-margin`, `--fit-target`, `--sleep-idle-seconds`, `--spec-default`, `--agent`, `--host`, `--port`, `--path`, `--log-file`), its subcommands (`serve`, `fit-params`, `version`), the `/models` routes and `status.value` / `status.failed` fields, the 11 preset keys, the `version` output format and the preset error message still exist and are unchanged, so the app needs no source change and has nothing to push.
+
 
 ## 5. Candidates found by research
 
@@ -605,7 +617,7 @@ build/bin/llama-server -m gemma-4-26B-A4B-it-Q4_0.gguf -fa on -np 4 -kvu --spec-
 
 ## About the code
 
-This document describes every change but does not explain the source line by line; the code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `master` at `80d05b1e63` (767 commits after 28148b5f06), 23 code commits (22 performance changes plus the zero-budget fallback of S1), one commit per performance change (H3, H5 and H3b are one commit), each of which can be switched off on its own. If you are considering adopting any of these optimizations, I am happy to submit a PR or to provide the code in any other form that suits you. English is not my native language; for a long text like this one, the Chinese version is the original and AI translated it into English.
+This document describes every change but does not explain the source line by line; the code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `master` at `525dba5653` (940 commits after 28148b5f06), 23 code commits (22 performance changes plus the zero-budget fallback of S1), one commit per performance change (H3, H5 and H3b are one commit), each of which can be switched off on its own. If you are considering adopting any of these optimizations, I am happy to submit a PR or to provide the code in any other form that suits you. English is not my native language; for a long text like this one, the Chinese version is the original and AI translated it into English.
 
 ---
 
@@ -615,7 +627,7 @@ This document describes every change but does not explain the source line by lin
 
 中文为原文，英文版由 AI 基于中文版翻译。/ The Chinese version is the original; the English version is an AI translation of it.
 
-本项目优化 llama.cpp 的 Metal 后端在 Apple M5 上的性能，目标是让各种模型（稠密、MoE、不同注意力结构）和各种量化格式都基本达到这台机器的硬件上限。范围包括提示处理（预填充）、解码、投机解码（MTP / DFlash）、并发、短提示、启动和多轮对话缓存。全部改动基于上游 `master` 的 `80d05b1e63`（即 `28148b5f06` 之后 767 个提交）：23 个代码提交——22 项性能改动，每项改动一个提交（H3、H5 与 H3b 合为一个提交），加上 S1 的零预算回退——每项性能改动都可以单独关闭。
+本项目优化 llama.cpp 的 Metal 后端在 Apple M5 上的性能，目标是让各种模型（稠密、MoE、不同注意力结构）和各种量化格式都基本达到这台机器的硬件上限。范围包括提示处理（预填充）、解码、投机解码（MTP / DFlash）、并发、短提示、启动和多轮对话缓存。全部改动基于上游 `master` 的 `525dba5653`（即 `28148b5f06` 之后 940 个提交）：23 个代码提交——22 项性能改动，每项改动一个提交（H3、H5 与 H3b 合为一个提交），加上 S1 的零预算回退——每项性能改动都可以单独关闭。
 
 下表是全部改动开启时、与上游和 oMLX 的对比（M5 Max，满功率，服务器端到端，流式客户端，temperature 0；oMLX 开启其 INT8 预填充，两边都关闭 KV 量化）：
 
@@ -626,7 +638,7 @@ This document describes every change but does not explain the source line by lin
 
 "投机解码"一列：Qwen 用模型内置的 MTP 头（`--spec-type draft-mtp --spec-draft-n-max 3`），gemma 用 ggml-org 同一仓库提供的 DFlash 草稿模型（`--spec-type draft-dflash`）；oMLX 两者都用模型自带的 MTP 头。
 
-范围：23 个代码提交，33 个文件，+3210 / -126（其中 22 项性能改动为 +3152 / -123）。21 个在引擎（以 `ggml/src/ggml-metal/` 为主，`common/` 一行，测试用例加在 `tests/test-backend-ops/` 下），2 个在内置 Web UI（`tools/ui`，即 Llama.app 的界面；S1 及其零预算回退，后者还改动 `common/chat` 与服务器）。NAX 内核只在支持 Metal tensor API 的设备上生效（默认为 M5 / A19 及更新的芯片），其他设备保持上游路径。除 NVFP4 / TQ1_0 这类格式本身没有单独开关外，每项引擎改动都可以用环境变量关闭，便于 A/B 测试。
+范围：23 个代码提交，33 个文件，+3255 / -127（其中 22 项性能改动为 +3199 / -126）。21 个在引擎（以 `ggml/src/ggml-metal/` 为主，`common/` 一行，测试用例加在 `tests/test-backend-ops/` 下），2 个在内置 Web UI（`tools/ui`，即 Llama.app 的界面；S1 及其零预算回退，后者还改动 `common/chat` 与服务器）。NAX 内核只在支持 Metal tensor API 的设备上生效（默认为 M5 / A19 及更新的芯片），其他设备保持上游路径。除 NVFP4 / TQ1_0 这类格式本身没有单独开关外，每项引擎改动都可以用环境变量关闭，便于 A/B 测试。
 
 与上游及 oMLX 做了端到端对比的模型：Qwen3.8-27B Q5_K_M（稠密，GDN + 全注意力，q5_K / q6_K）、gemma-4-26B-A4B Q4_0（MoE，128 专家选 8，含 head size 512 的全局注意力层）。用 llama-bench 与上游对比的模型（第 3.3 节）：Qwen3.6-35B-A3B Q4_K_M（MoE，256 专家选 8，GDN + 全注意力）、Qwen3.8-Flash-Next UD-IQ4_XS（MoE，512 专家选 10，GDN + 全注意力，每 KV 头 12 个 query 头；专家为 iq3_xxs / iq4_xs / q5_0 / iq4_nl）、gemma-4-31B Q4_0（稠密，含 head size 512 的全局注意力层）。其余量化格式用 `test-backend-ops` 做了数值校验，并在合成权重上做了内核级计时（第 7 节）。
 
@@ -677,33 +689,33 @@ M5 这一代在每个 GPU 核心里加入了矩阵单元（NAX，通过 Metal te
 
 ## 2. 改动一览
 
-按分支中的顺序，每项一个提交（H3、H5 与 H3b 是一个提交）。"格式"一栏说明矩阵乘类改动作用于哪些权重格式；其余改动与权重格式无关。S1 的零预算回退是一个单独的后续提交 `deef4a20f3ff`，本身不是一项性能改动，因此不列入此表。
+按分支中的顺序，每项一个提交（H3、H5 与 H3b 是一个提交）。"格式"一栏说明矩阵乘类改动作用于哪些权重格式；其余改动与权重格式无关。S1 的零预算回退是一个单独的后续提交 `5d1fbb1a9233`，本身不是一项性能改动，因此不列入此表。
 
 | # | 提交 | 改动 | 行数 | 格式 | 开关 |
 |---|---|---|---|---|---|
-| A1 | `3d24de27955d` | 寄存器常驻的 NAX flash attention（预填充，head size 128 / 256 / 512） | +460 / -11 | -（F16 K/V） | `GGML_METAL_FA_NAX_DISABLE` |
-| A2 | `90d6c4348036` | tensor mul_mm 前的 f32 -> f16 激活转换 | +143 / -7 | F16 与量化格式 | `GGML_METAL_MM_F16_ACT_DISABLE` |
-| A3 | `7c3533783c87` | 反量化到 f16 + 寄存器常驻的 NAX mat-mat，长 K 用 split-K（>= 1024 行） | +414 / -4 | F16 + 25 种量化格式 | `GGML_METAL_MM_NAX_DISABLE` |
-| A4 | `0d394b9e910c` | gated delta net 每状态行 4 个 lane | +214 / -2 | - | `GGML_METAL_GDN_R8_DISABLE` |
-| I8 | `c1ec3d743c75` | int8 NAX mat-mat（每 128 列一个 scale，量化前做 Walsh-Hadamard 变换） | +276 / -7 | 25 种量化格式 | `GGML_METAL_MM_I8_DISABLE` |
-| A5 | `fa9b084bfdf1` | SWIGLU 融合进使用它的 NAX mat-mat | +220 / -7 | 同 A3 | `GGML_METAL_GLU_MM_DISABLE` |
-| S1 | `8ab9cbb6c98e` | 关闭思考时保留对话缓存（Web UI） | +12 / -1 | - | 界面设置 |
-| S2-a | `0daf7593d8cb` | 加载时不对新分配的 KV / 递推状态缓冲区清零 | +45 / -1 | - | `GGML_METAL_CLEAR_SKIP_DISABLE` |
-| K3 | `13afa6fdfc62` | 2-3 行的跨行 mat-vec | +322 / -1 | q4_K（2-3 行）、q5_K（2 行） | `GGML_METAL_MV_XR_DISABLE` |
-| S2-c | `30a0e399e555` | 新缓冲区的首次驻留请求放到后台 | +46 / -5 | - | `GGML_METAL_RSET_ASYNC_DISABLE` |
-| A2 门槛 | `307eafcd3ac5` | 128 行且 4 GFLOP 起才做 f16 激活转换 | +16 / -1 | 同 A2 | `GGML_METAL_MM_F16_ACT_ROWS_128_DISABLE` |
-| H4 | `320fe3cefc85` | 2-64 行的 NAX few-row mat-mat | +415 / -10 | few-row 内核支持的全部格式，行数范围见第 7 节 | `GGML_METAL_MV_NAX_DISABLE` |
-| M1 | `36100d17e228` | MoE mat-mat（MUL_MAT_ID）从 16 个 token 起使用（原为 32） | +11 / -8 | 全部格式 | `GGML_METAL_MM_ID_MIN16_DISABLE` |
-| M2 | `00500e2e3c9a` | MoE mat-mat 每块 64 个条目（专家平均 >= 32 个条目时） | +91 / -132 | 全部格式 | `GGML_METAL_MM_ID_WIDE_DISABLE` |
-| A6 | `313637290b7b` | BF16 K/V 缓存的 NAX flash attention（预填充与 GQA，寄存器内转 f16） | +36 / -17 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
-| A8 | `df3766e233b8` | BF16 权重的 NAX mat-mat（1024 行起） | +48 / -24 | BF16 | `GGML_METAL_MM_NAX_BF16_DISABLE` |
-| A7 | `a7a5b3fa0566` | MLA 头尺寸 192/128、576/512 的 NAX flash attention | +28 / -18 | MLA | `GGML_METAL_FA_NAX_MLA_DISABLE` |
-| A9 | `f3230df9b077` | 本分支 MMA / NAX / few-row 内核与 Metal GET_ROWS 的 TQ1_0，以及自身 NAX/few-row 路径的 NVFP4（标准 TQ1_0 路径现由上游 #35093 提供，NVFP4 由 #32825 提供） | +149 / -6 | TQ1_0, NVFP4 | -（格式本身无开关） |
-| A3b | `84abf62703fc` | int8 的 NAX mat-mat 门槛降到 448 行 | +12 / -8 | int8 路径的量化格式 | `GGML_METAL_MM_NAX_MIN_ROWS` |
-| A5b | `370376c53499` | 融合 GLU 把激活写进 mat-mat 自己的结果（修内存竞争） | +16 / -24 | 同 A3 | `GGML_METAL_GLU_MM_DISABLE` |
-| A10 | `9a712f6389c1` | BF16 + head size 512 / 576 的大 batch 预填充让回 tensor 内核 | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
-| H3 / H5 / H3b | `4e3712acf671` | 一个提交。H3：共享 KV 头的 query 头打包进一个 NAX 注意力 tile（解码、投机解码验证；head size 128-512）。H5：同样用于量化 K/V 缓存。H3b：最多 8 个 16 行 tile、行块、运行期 KV 份数。也能通过 `kv_rows` 列表读 K/V（第 6.5 节） | +526 / -56 | -（F16 / BF16 K/V）；q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl 缓存 | `GGML_METAL_FA_GQA_DISABLE`、`GGML_METAL_FA_GQA_Q_DISABLE` |
-| | | **合计** | **+3403 / -122** | | |
+| A1 | `c9dc4bdc3627` | 寄存器常驻的 NAX flash attention（预填充，head size 128 / 256 / 512） | +460 / -11 | -（F16 K/V） | `GGML_METAL_FA_NAX_DISABLE` |
+| A2 | `e6ae6e8ebdf1` | tensor mul_mm 前的 f32 -> f16 激活转换 | +153 / -7 | F16 与量化格式 | `GGML_METAL_MM_F16_ACT_DISABLE` |
+| A3 | `1ff527f7a0d8` | 反量化到 f16 + 寄存器常驻的 NAX mat-mat，长 K 用 split-K（>= 1024 行） | +419 / -3 | F16 + 25 种量化格式 | `GGML_METAL_MM_NAX_DISABLE` |
+| A4 | `f486108c8dba` | gated delta net 每状态行 4 个 lane | +214 / -2 | - | `GGML_METAL_GDN_R8_DISABLE` |
+| I8 | `ab0a6ac3fab0` | int8 NAX mat-mat（每 128 列一个 scale，量化前做 Walsh-Hadamard 变换） | +276 / -7 | 25 种量化格式 | `GGML_METAL_MM_I8_DISABLE` |
+| A5 | `b6f5553fec73` | SWIGLU 融合进使用它的 NAX mat-mat | +233 / -7 | 同 A3 | `GGML_METAL_GLU_MM_DISABLE` |
+| S1 | `c7c2838cf9fb` | 关闭思考时保留对话缓存（Web UI） | +12 / -1 | - | 界面设置 |
+| S2-a | `2473003ae44e` | 加载时不对新分配的 KV / 递推状态缓冲区清零 | +47 / -1 | - | `GGML_METAL_CLEAR_SKIP_DISABLE` |
+| K3 | `7c15599740e3` | 2-3 行的跨行 mat-vec | +324 / -1 | q4_K（2-3 行）、q5_K（2 行） | `GGML_METAL_MV_XR_DISABLE` |
+| S2-c | `ed426d126fea` | 新缓冲区的首次驻留请求放到后台 | +46 / -5 | - | `GGML_METAL_RSET_ASYNC_DISABLE` |
+| A2 门槛 | `ad7b3cc5e989` | 128 行且 4 GFLOP 起才做 f16 激活转换 | +16 / -1 | 同 A2 | `GGML_METAL_MM_F16_ACT_ROWS_128_DISABLE` |
+| H4 | `9f84a1c285a1` | 2-64 行的 NAX few-row mat-mat | +427 / -10 | few-row 内核支持的全部格式，行数范围见第 7 节 | `GGML_METAL_MV_NAX_DISABLE` |
+| M1 | `386abe1bda36` | MoE mat-mat（MUL_MAT_ID）从 16 个 token 起使用（原为 32） | +11 / -8 | 全部格式 | `GGML_METAL_MM_ID_MIN16_DISABLE` |
+| M2 | `261214f72bc7` | MoE mat-mat 每块 64 个条目（专家平均 >= 32 个条目时） | +91 / -132 | 全部格式 | `GGML_METAL_MM_ID_WIDE_DISABLE` |
+| A6 | `a6d99b32edc3` | BF16 K/V 缓存的 NAX flash attention（预填充与 GQA，寄存器内转 f16） | +40 / -17 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
+| A8 | `02b959b61523` | BF16 权重的 NAX mat-mat（1024 行起） | +48 / -24 | BF16 | `GGML_METAL_MM_NAX_BF16_DISABLE` |
+| A7 | `04be995bf834` | MLA 头尺寸 192/128、576/512 的 NAX flash attention | +28 / -18 | MLA | `GGML_METAL_FA_NAX_MLA_DISABLE` |
+| A9 | `cd7a3fff864e` | 本分支 MMA / NAX / few-row 内核与 Metal GET_ROWS 的 TQ1_0，以及自身 NAX/few-row 路径的 NVFP4（标准 TQ1_0 路径现由上游 #35093 提供，NVFP4 由 #32825 提供） | +12 / -4 | TQ1_0, NVFP4 | -（格式本身无开关） |
+| A3b | `588344d324bb` | int8 的 NAX mat-mat 门槛降到 448 行 | +12 / -8 | int8 路径的量化格式 | `GGML_METAL_MM_NAX_MIN_ROWS` |
+| A5b | `9e548d899aec` | 融合 GLU 把激活写进 mat-mat 自己的结果（修内存竞争） | +14 / -26 | 同 A3 | `GGML_METAL_GLU_MM_DISABLE` |
+| A10 | `683ce8365b73` | BF16 + head size 512 / 576 的大 batch 预填充让回 tensor 内核 | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
+| H3 / H5 / H3b | `63e30c7c2922` | 一个提交。H3：共享 KV 头的 query 头打包进一个 NAX 注意力 tile（解码、投机解码验证；head size 128-512）。H5：同样用于量化 K/V 缓存。H3b：最多 8 个 16 行 tile、行块、运行期 KV 份数。也能通过 `kv_rows` 列表读 K/V（第 6.5 节） | +536 / -56 | -（F16 / BF16 K/V）；q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl 缓存 | `GGML_METAL_FA_GQA_DISABLE`、`GGML_METAL_FA_GQA_Q_DISABLE` |
+| | | **合计** | **+3255 / -127** | | |
 
 ## 3. 效果
 
@@ -833,7 +845,7 @@ pp16 / pp24 相当于一次投机解码验证或一段短提示的步长。解�
 - **MoE 门槛以真实路由为准。** 合成的 MoE 权重用均匀随机路由，条目平均分到各个专家；真实路由并不均匀。M1 / M2 覆盖哪些格式来自合成扫描，门槛则在真实模型上确认：在 Qwen 的专家形状上，均匀路由下 M1 在 16-24 token 时看起来更慢，而在两个 Qwen MoE 模型上它都更快（第 6.2 节）。
 - **精度把关。** 每个模型都以上游的完整 logits 为基准测 KL 散度（逐 token 配对比较，比困惑度灵敏得多），并以上游自身 `-fa on` 与 `-fa off` 之间的差作为"正常数值差异"的参照；有损的改动要么改进到参照量级附近，要么写明代价并可单独关闭（见第 9 节）。
 - **固定提示。** 投机解码的速度取决于生成文本接受了多少草稿；对单项改动的端到端对比使用固定提示，并确认输出文本相同后再比较耗时。
-- **上游核查。** 此前各轮都在上游 `master` 上重建并重新测量；本文基于 `80d05b1e63`（即 `28148b5f06` 之后 767 个提交）。第 3.1、3.2 节与第 6.1-6.5 节测于 `67107ac34f`，第 3.3 节与 M2 门槛的数据测于 `18ab62a8ec`；那些测量之后没有任何上游提交改变这里测过的内核（其间 Metal 改动只有 GROUP_NORM 的修复、Top-K 的确定性调整、vector FA 路径的越界保护、TRI 的 select 修复、SOLVE_TRI 内核的越界保护，以及 MUL_MAT 的 src1 精度门控（只增加支持性检查，内核不变），以及新的 CONV_2D 隐式 GEMM 内核，再到 CONV_2D 的 tensor API 内核与 split-K、以及缓冲区清零路径上的一处 `NSMakeRange` 修复；CONV_2D 的工作属于别的算子，blit 修复不改变这里测过的内核）。此后 #32300 只改变 norm 链 MUL/ADD 融合的发生位置，不改变这里测过的内核。
+- **上游核查。** 此前各轮都在上游 `master` 上重建并重新测量；本文基于 `525dba5653`（即 `28148b5f06` 之后 940 个提交）。第 3.1、3.2 节与第 6.1-6.5 节测于 `67107ac34f`，第 3.3 节与 M2 门槛的数据测于 `18ab62a8ec`；那些测量之后没有任何上游提交改变这里测过的内核（其间 Metal 改动只有 GROUP_NORM 的修复、Top-K 的确定性调整、vector FA 路径的越界保护、TRI 的 select 修复、SOLVE_TRI 内核的越界保护，以及 MUL_MAT 的 src1 精度门控（只增加支持性检查，内核不变），以及新的 CONV_2D 隐式 GEMM 内核，再到 CONV_2D 的 tensor API 内核与 split-K、以及缓冲区清零路径上的一处 `NSMakeRange` 修复；CONV_2D 的工作属于别的算子，blit 修复不改变这里测过的内核）。此后 #32300 只改变 norm 链 MUL/ADD 融合的发生位置，不改变这里测过的内核。
 
 **Rebase 核查（b12257）。** 分支从 b12229 rebase 到 `17701e48d7`（b12257，28 个上游提交），并逐个提交核对：没有上游改动重复或替代这 22 项改动，也没有让任何一项变得不必要，因此没有删除改动。这 28 个提交没有 Metal 改动；唯一的交集是 Web UI 的设置键/条目（双方都是新增）与 `tests/test-backend-ops.cpp`（双方都是新增用例），合并时两边都保留。下面的基准数字没有为这次 rebase 重新测量。
 
@@ -905,6 +917,18 @@ Llama-macOS 从 `a3693358f4` rebase 到 `2906a403ef`（5 个上游提交、0 个
 其余 111 个上游提交属于其他后端、模型/词表/mtmd、server/CLI、Web UI 与 CI，没有重复或取代其余任何保留优化。特别地，#26460（flash attention 解析为关闭时重建 KV cache）是内部布局修复，与 S2-a 互补而非替代；#34318（`--moe-cache-fit`）是 opt-in，不改我们使用的参数。 #35112 退役四个显示设置（`alwaysShowMessageStats`、`fullHeightBlocks`、`renderThinkingAsMarkdown`、`renderUserContentAsMarkdown`），但保留 `keepCacheThinkingOff` 及其注册条目，退役键迁移也不会碰它。`common/chat.*` 在这段范围没有改动，S1-fallback 的 `/props` `chat_template_caps.supports_reasoning_budget` 探测仍然有效：服务器仍要求模板暴露 thinking end tags 才接受 reasoning budget，`server_context::get_meta()` 仍是 `/props` 的路径。没有运行 `tests/test-backend-ops`；Metal 的 `llama-cli` 与 `llama-server` 增量编译通过，拆分后的 `test-backend-ops` 目标也只做了编译（未运行）。
 
 Llama-macOS 已经在其上游 `main` HEAD `2906a403ef`（落后 0 个提交、无本地提交、工作区干净），因此 app 侧不需要 rebase，也没有可推送内容。引擎契约仍然成立：`llama serve`、`llama fit-params` 与 `llama version`、app 传入的全部 flag、11 个 preset 键、`/models` 路由与 `status.value`/`status.failed` 字段、`version` 输出格式和 preset 拒绝文案都未变化。 #34350（`llama serve` service mode）在没有模型参数时仍走前台 preset-router 路径，而 app 正是这样启动的；#166 的启动凭据认证仍然保留。因此不需要改动 app 源码。旧有的非阻断备注仍在：app 的量名表不认识 PTQ1_0，会把它显示成 TQ1_0；TQ1_0 本身已在表中，且本轮 Metal 仍不支持 PTQ1_0，因此留作后续。
+
+**Rebase 核查（525dba5653）。** 分支从 `80d05b1e63` rebase 到 `525dba5653`（173 个上游提交，至 tag b13719；即 `28148b5f06` 之后 940 个提交），并逐个提交核对。没有上游改动重复或替代这 22 项性能改动或 S1 的零预算回退，因此没有删除优化，分支仍是同样的 23 个代码提交（加上 10 个文档提交共 33 个提交）。有四处上游改动需要适配我们的代码，全部折回对应的优化提交：
+
+- #35659（`0dc183905788`）把不对齐的 `mul_mm` / `mul_mm_id` 矩阵加载改成带守卫的逐元素回退（`ggml_metal_mul_mm_is_aligned`、`bc_inp`）。A2（`e6ae6e8ebdf1`）与 M1 保留上游的对齐条件并删掉上游已删除的注释。A3（`1ff527f7a0d8a`）与 H4（`9f84a1c285a1`）现在在进入自建的 NAX mat-mat / few-row 内核之前也要求 `ggml_metal_mul_mm_is_aligned(src0)`，因为这些路径绕过通用 pipeline；不对齐的 view 留走通用逐元素路径。该 helper 从 `ggml-metal-device.h` 导出供共享选择代码使用。M2 使用通用 `mul_mm_id` pipeline，自动继承这个守卫。同一轮对齐检查也覆盖内部缓冲区：额外的 f16 / int8 缓冲区现在通过 `ggml_metal_op_mul_mat_extra_offset` 从 `GGML_PAD(ggml_nbytes(op), 32)` 开始（F32 结果若为奇数个元素，原起点只有 4 字节对齐）；A2 预留这段填充，A3 与 I8（`ab0a6ac3fab0`）的反量化权重和 int8 操作数都从该对齐起点偏移。A5（`b6f5553fec73`）还要求 gate 与 up 的 data 指针为 16 字节对齐，供其 int8 融合读使用；H4 要求 `src1->data` 为 16 字节对齐，供其 float4 激活读使用。
+- #35077（`4aec11771dac`）用 `#if defined(GGML_METAL_HAS_BF16)` 包住上游 BF16 tensor FA 实例。A6（`a6d99b32edc3`）与 H3（`63e30c7c2922`）现在以同样的方式守卫 bfloat 的 `fa_nax_kv4` 重载、`fa_nax_kv_is_q` trait 以及所有 NAX / GQA 的 bfloat 实例，使 BF16 关闭时 `fa_tensor.metal` 仍可编译、Metal 后端仍可初始化（Llama-macOS 在 macOS 26 之前会设置 `GGML_METAL_BF16_DISABLE=1`）。H3 仍在 A10 之后重新加入 GQA 的 bfloat dk512 / dk576 实例，现在位于守卫之内；A10 仍让 head size >= 512 的 BF16 预填充留在 tensor 内核。
+- #34944（`fea8bb72b5dc`）让 `GGML_OP_GLU` 可以原地分配。Metal 已有的分配依赖会把 gate 与 up 保留到融合的 GLU + MUL_MAT 之后，因此融合快路径仍有自己的结果缓冲区；另外 A5 现在在 FULL 模式检查 GLU 结果不与任一输入别名，否则回退到通用 GLU 与矩阵乘。A5b 把激活放进 GLU 结果缓冲区的做法不变。
+- #34174（`20dfac56581d`）加入可选的映射文件稀疏 KV 缓存（`--kv-offload-dir`），其 clear 会把文件截断为零。S2-a（`2473003ae44e`）在 `params.kv_offload_dir` 非空时保留 `llama_memory_clear(..., true)`，只对其他缓存跳过清零（`false`），因此映射文件的 warmup K/V 仍遵循上游的零填充约定。
+
+rebase 在 A2 与 M1 处停下（都与 #35659 删掉的注释和对齐 helper 相邻），折入守卫与偏移 helper 时又在 device.h、ops.h、ops.cpp、ggml-metal.cpp 与 fa_tensor.metal（A3、A8、A3b、A7、A10、H3）遇到相邻上下文冲突；全部按同时保留上游语义与我们的守卫解决。A7、A8、A10 自身的逻辑不变，只是围绕 BF16 守卫的位置调整。其余交集不需要改动：#35332（`12e4ac331a5de`）的 chat parser 重构保留了 `thinking_end_tags`，也保留了 S1 的 `/props` 回退使用的 `common_chat_templates_apply` 探测；#35675 从 UI 移除 Default reasoning 选项，但 `resolveReasoningEffort` 仍把 OFF 解析为 OFF，`keepCacheThinkingOff` 路径与零预算回退仍适用；#35777 只在聊天 store 重置 completion id；#34944 的 CUDA 部分只改融合分配，#26468（softmax 扫描合并）只在 CPU 路径，都不改变这里测过的 Metal 内核。其余上游提交属于其他后端、模型 / 词表 / mtmd、server / UI / CI，不碰我们的路径。没有运行 `GGML_METAL_MM_F16_ACT_DISABLE=1` / `GGML_METAL_MM_NAX_DISABLE=1` 的白盒验证；`build-app` 增量编译 `llama-cli` 与 `llama-server` 通过，且没有重跑测试套件、基准或 Metal shader。
+
+Llama-macOS 从 `2906a403ef` fast-forward 到 `bfeef47117`（8 个上游提交、0 个本地提交、工作区干净），不需要 rebase。这 8 个提交是：不杀死持有端口的 llama 服务、引擎 pin 提到 b13499、512k / 1M 上下文档位、忽略规则清理、接受 `fit-params` 的额外列、只在下载无法恢复时报失败、启动扫描期间暂停 app-hang 检查，以及聊天模型默认 32k 上下文。引擎 pin 是 b13499（已经是 `525dba5653` 的祖先），下限是 b11930；rebase 后的引擎是 b13719，而 app 只与 target / floor 这两个下界比较。它传入的全部 flag（`--models-preset`、`--models-max`、`--models-memory-margin`、`--fit-target`、`--sleep-idle-seconds`、`--spec-default`、`--agent`、`--host`、`--port`、`--path`、`--log-file`）、子命令（`serve`、`fit-params`、`version`）、`/models` 路由与 `status.value` / `status.failed` 字段、11 个 preset 键、`version` 输出格式与 preset 报错文案都仍然存在且未变，因此 app 不需要源码改动，也没有需要推送的内容。
+
 
 ## 5. 调研到的候选方案
 
@@ -1218,4 +1242,4 @@ build/bin/llama-server -m gemma-4-26B-A4B-it-Q4_0.gguf -fa on -np 4 -kvu --spec-
 
 ## 关于代码
 
-本文档描述每项改动，但不逐行解释源码；代码在 `LXD-8/llama.cpp` 的 `metal-m5` 分支，基于上游 `master` 的 `80d05b1e63`（即 `28148b5f06` 之后 767 个提交），23 个代码提交（22 项性能改动加上 S1 的零预算回退），每项性能改动一个提交（H3、H5 与 H3b 合为一个），各自可以单独关闭。如果你考虑采用其中的某项优化，我很乐意提交 PR 或以你方便的其他形式提供代码。英语不是我的母语，像本文这样的长文，我以中文为原文，再由 AI 翻译成英文。
+本文档描述每项改动，但不逐行解释源码；代码在 `LXD-8/llama.cpp` 的 `metal-m5` 分支，基于上游 `master` 的 `525dba5653`（即 `28148b5f06` 之后 940 个提交），23 个代码提交（22 项性能改动加上 S1 的零预算回退），每项性能改动一个提交（H3、H5 与 H3b 合为一个），各自可以单独关闭。如果你考虑采用其中的某项优化，我很乐意提交 PR 或以你方便的其他形式提供代码。英语不是我的母语，像本文这样的长文，我以中文为原文，再由 AI 翻译成英文。
