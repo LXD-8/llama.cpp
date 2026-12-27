@@ -22,6 +22,8 @@ All changes on, compared with upstream and oMLX (full power, server end to end; 
 
 **Qwen4-35B-A3B Q8_0 update (2026-12-28):** on this machine's Q8_0 model, the four-row Q8_0 mat-vec raised plain decode 82.72 → 84.29 t/s and MTP (draft 3) novel/echo 70.3 → 74.3 / 117.2 → 121.7 t/s; `ubatch=2048` raised pp2048 from 2342.8 to 2972.5 t/s. MTP draft length is workload-dependent. `GGML_METAL_MM_Q8_R4_DISABLE=1` restores the old kernel; details and caveats are in [section 7.5](metal-m5.md#75-qwen4-35b-a3b-q8_0-row-block-mat-vec-and-launch-tuning-2026-12-28).
 
+**Splash-inspired follow-up (2026-12-28):** the local `incoai/Qwen4-35B-A3B-DFlash2` checkpoint was converted to `dflash2-Qwen4-35B-A3B-BF16.gguf` for llama.cpp's existing `draft-dflash2` driver. On the same Qwen4 Q8_0 prompts, the best tested hybrid was MTP `n_max=1` + `ngram-simple` (`size_n=3, size_m=20`): **novel 91.2 t/s, echo 283.6 t/s**, versus 74.3 / 121.7 for plain MTP `n_max=3`; DFlash2 `n_max=4` alone gave 79.1 / 140.2. Echo benefits from prompt lookup and is prompt-sensitive; no source default was changed. Splash's prefill lead is mainly persistent direct-int8 weight planes and int8 MoE gate/up, not ANE or ubatch; not yet ported. See [section 7.6](metal-m5.md#76-splash-inspired-follow-up-speculative-lookup-and-qwen4-findings-2026-12-28).
+
 ## Changes
 
 | # | Change | Main effect |
@@ -100,6 +102,8 @@ The code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `ma
 - 精度：除 I8 外的改动与上游一致到参照量级；I8 在 gemma 上有可见代价，可单独关闭（第 9 节）。
 
 **Qwen4-35B-A3B Q8_0 更新（2026-12-28）：** 在本机 Q8_0 模型上，四行 Q8_0 mat-vec 把普通解码从 82.72 提升到 84.29 t/s，把 MTP（3 个草稿）的 novel / echo 从 70.3 / 117.2 提升到 74.3 / 121.7 t/s；`ubatch=2048` 把 pp2048 从 2342.8 提升到 2972.5 t/s。MTP 草稿长度要按工作负载选择。`GGML_METAL_MM_Q8_R4_DISABLE=1` 可恢复旧内核；细节和注意事项见[第 7.5 节](metal-m5.md#75-qwen4-35b-a3b-q8_0行块-mat-vec-与启动参数调优2026-12-28)。
+
+**借鉴 Splash 的后续（2026-12-28）：** 把本机 `incoai/Qwen4-35B-A3B-DFlash2` 检查点转换为 `dflash2-Qwen4-35B-A3B-BF16.gguf`，供 llama.cpp 现有的 `draft-dflash2` 驱动使用。同一 Qwen4 Q8_0 提示下，实测最佳的混合配置是 MTP `n_max=1` + `ngram-simple`（`size_n=3, size_m=20`）：**novel 91.2 t/s、echo 283.6 t/s**，而纯 MTP `n_max=3` 为 74.3 / 121.7；DFlash2 `n_max=4` 单独为 79.1 / 140.2。echo 主要受益于提示查找且对提示内容敏感；没有改源码默认值。Splash 的预填充领先主要来自持久化直接 int8 权重平面与 int8 MoE gate/up，不是 ANE 或 ubatch；这些尚未移植。详见[第 7.6 节](metal-m5.md#76-借鉴-splash-的后续调研投机查找与-qwen4-发现2026-12-28)。
 
 ## 改动
 

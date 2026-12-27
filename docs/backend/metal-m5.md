@@ -534,6 +534,23 @@ Measured on the same M5 Max with `/Users/li/models/Qwen4-35B-A3B-GGUF` (Q8_0 mai
 - **MTP draft length.** With the same server and two standard prompts, decode was **novel 89.5 / 82.0 / 74.3 t/s** and **echo 105.2 / 112.8 / 121.7 t/s** for `--spec-draft-n-max 1/2/3`. Creative text favors one draft; exact copying favors three. `--spec-draft-p-min` 0.1 / 0.5 / 0.8 did not beat those points, and the default `n_max=3` was kept. Choose per workload, or use `2` as the compromise.
 - **Checks.** Targeted `test-backend-ops -b MTL0` Q8_0 cases: `MUL_MAT` 256/256 and `MUL_MAT_ID` 151/151 passed. The full `MUL_MAT_ID` run also reports 33 `f8_e4m3` failures in paths not touched by this change.
 
+### 7.6 Splash-inspired follow-up: speculative lookup and Qwen4 findings (2026-12-28)
+
+Splash 1.9.2 is a separate runtime, not a drop-in `ggml-metal` kernel. Its matched-weight local Q8_0 report measured about 9.2k prefill, 153.7 novel decode and 582 echo decode; the README's 7.5k prefill table uses UD-Q4_K_M, so only the matched-weight report is a like-for-like reference. Source review attributes the remaining gap mainly to persistent int8 weight planes read directly by int8 MMA (no per-call Q8_0 dequant, WHT or temporary copy), int8 MoE gate/up, block GDN prefill, and a DFlash2 tree with prompt lookup. ANE prefill does not apply to Qwen4's MoE, and ubatch 2048 is already used on the llama.cpp side. These kernel rewrites were not attempted in this round.
+
+The portable part was tested. llama.cpp already implements `draft-dflash2`, so the local `incoai/Qwen4-35B-A3B-DFlash2` checkpoint was converted without changing existing files to `/Users/li/models/Qwen4-35B-A3B-GGUF/dflash2-Qwen4-35B-A3B-BF16.gguf` (`81` tensors, BF16; target layers 20/24/28/32/36, `attn_input`). With the same server flags (`-np 1 -c 8192 -b 2048 -ub 2048 -fa on`) and the standard novel/echo prompts:
+
+| speculative configuration | novel t/s | echo t/s |
+|---|---:|---:|
+| MTP `n_max=3` (previous best) | 74.3 | 121.7 |
+| MTP `n_max=1` + `ngram-simple` `size_n=3`, `size_m=20` | **91.2** | **283.6** |
+| DFlash2 `n_max=4` | 79.1 | 140.2 |
+| DFlash2 `n_max=4` + `ngram-simple` `size_n=3`, `size_m=16` | 81.3 | 165.5 |
+| DFlash2 `n_max=4` + `ngram-simple` `size_n=3`, `size_m=20` | 81.3 | 264.6 |
+| MTP `n_max=3` + `ngram-simple` `size_n=3`, `size_m=20` | 74.6 | 185.7 |
+
+The best tested recipe is `--spec-type draft-mtp,ngram-simple --spec-draft-n-max 1 --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 20 --spec-ngram-simple-min-hits 1`. `ngram-simple` supplies the prompt-lookup chain when the prompt repeats, which is why echo gains so much; this is more sensitive to the prompt than the other rows and should not be read as a universal rate. MTP `n_max=1` without lookup keeps the earlier novel/echo trade-off (about 89.5/105.2 t/s), while DFlash2's `n_max` 3/4/5/7 sweep gave novel 79.2/79.1/75.3/67.3 and echo 131.7/140.2/141.9/140.9 t/s, with 3 or 4 the useful range. No source change or default was made in this round; the converted draft and the hybrid flags are local runtime assets. The Splash-style direct-Q8_0 int8 dense/MoE kernels and tree verification remain the main candidates for a future code round.
+
 ## 8. Implementation of the kept changes
 
 **A1: NAX flash attention** (`kernels/fa_tensor.metal`, dispatch in `ggml-metal-ops.cpp`). Prefill attention with F16 K/V keeps the scores, the probabilities and O in registers (16x32x16 `matmul2d` fragments, BQ = 64, BK = 32), following MLX's `steel_attention_nax`; the head dim is split over WN simdgroups (1 for head size 128, 2 for 256, 4 for 512), whose partial scores are added through threadgroup memory in a fixed order. The mask flag of each block is prefetched one block ahead: otherwise the branch that skips fully-masked blocks waits for a device memory load every iteration (+4-8% end to end from this alone). ALiBi and softcap fall back to the existing tensor kernel.
@@ -1179,6 +1196,23 @@ S2-c 依赖 S2-a：清零会触碰页面，缓冲区就不再是"新的"，所�
 - **预填充 ubatch。** `llama-bench -p 2048 -n 0 -b 2048` 从 **`-ub 512` 的 2342.8 t/s 提升到 `-ub 2048` 的 2972.5 t/s（+26.9%）**。`-p 8192 -b 4096` 下，`-ub 2048` 与 `-ub 4096` 按两种顺序测得 2210.8/2437.3 对 2372.4/2496.3 t/s（+2.4%～+7.3%）。`common` 的默认 fit 会在内存允许时把未显式指定的 ubatch 自动提高到最多 2048；`llama-bench` 默认是 512，需要显式指定。只有在长提示且统一内存有余量时才建议用 `-b 4096 -ub 4096`。
 - **MTP 草稿长度。** 同一服务器、两种标准提示下，`--spec-draft-n-max 1/2/3` 的解码速度为 **novel 89.5 / 82.0 / 74.3 t/s**，**echo 105.2 / 112.8 / 121.7 t/s**。创作类文本用一个草稿更快，精确复制用三个更快。`--spec-draft-p-min` 取 0.1 / 0.5 / 0.8 都没有超过这些点，因此保留默认 `n_max=3`；可以按工作负载选择，或以 2 折中。
 - **检查。** `test-backend-ops -b MTL0` 的定向 Q8_0 用例：`MUL_MAT` 256/256、`MUL_MAT_ID` 151/151 通过。完整 `MUL_MAT_ID` 运行还报告 33 个 `f8_e4m3` 失败，位于本次未改动的路径。
+
+### 7.6 借鉴 Splash 的后续调研：投机查找与 Qwen4 发现（2026-12-28）
+
+Splash 1.9.2 是独立运行时，不是可直接搬入的 `ggml-metal` 内核。它在同一份权重上的本地 Q8_0 报告测得约 9.2k 预填充、153.7 novel 解码、582 echo 解码；README 的 7.5k 预填充表用的是 UD-Q4_K_M，所以只有同权重报告适合横向比较。源码审阅显示，剩余差距主要来自：加载后持久化的 int8 权重平面直接供 int8 MMA 读取（没有每次调用的 Q8_0 反量化、WHT 或临时副本）、MoE gate/up 的 int8 路径、块化 GDN 预填充，以及带 prompt lookup 的 DFlash2 树。ANE 预填充不适用于 Qwen4 的 MoE，llama.cpp 侧也已经使用 ubatch 2048。这些内核改写本轮没有尝试。
+
+可移植的部分已经实测。llama.cpp 已实现 `draft-dflash2`，所以把本机 `incoai/Qwen4-35B-A3B-DFlash2` 检查点转换为新文件 `/Users/li/models/Qwen4-35B-A3B-GGUF/dflash2-Qwen4-35B-A3B-BF16.gguf`（81 个张量，BF16；target layers 20/24/28/32/36，`attn_input`），没有改动已有文件。同一服务器参数（`-np 1 -c 8192 -b 2048 -ub 2048 -fa on`）和标准 novel/echo 提示下：
+
+| 投机解码配置 | novel t/s | echo t/s |
+|---|---:|---:|
+| MTP `n_max=3`（此前最佳） | 74.3 | 121.7 |
+| MTP `n_max=1` + `ngram-simple` `size_n=3`、`size_m=20` | **91.2** | **283.6** |
+| DFlash2 `n_max=4` | 79.1 | 140.2 |
+| DFlash2 `n_max=4` + `ngram-simple` `size_n=3`、`size_m=16` | 81.3 | 165.5 |
+| DFlash2 `n_max=4` + `ngram-simple` `size_n=3`、`size_m=20` | 81.3 | 264.6 |
+| MTP `n_max=3` + `ngram-simple` `size_n=3`、`size_m=20` | 74.6 | 185.7 |
+
+目前实测最好的组合是 `--spec-type draft-mtp,ngram-simple --spec-draft-n-max 1 --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 20 --spec-ngram-simple-min-hits 1`。`ngram-simple` 在提示重复时提供查找链，因此 echo 提升很大；这一项比其他行更依赖提示内容，不宜当作通用速率。单独 MTP `n_max=1` 保持早先的 novel/echo 取舍（约 89.5/105.2 t/s）；DFlash2 的 `n_max` 3/4/5/7 扫描得到 novel 79.2/79.1/75.3/67.3、echo 131.7/140.2/141.9/140.9 t/s，可用范围是 3 或 4。本轮没有改源码或默认值，转换后的草稿和混合参数是本地运行时资产。Splash 式 Q8_0 直接 int8 稠密 / MoE 内核和树验证仍是后续代码轮次的主要候选。
 
 ## 8. 保留项的实现
 
