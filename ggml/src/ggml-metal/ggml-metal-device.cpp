@@ -1215,8 +1215,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_Q8_0:
             {
                 nsg = N_SG_Q8_0;
-                nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                static const bool r4_disabled = getenv("GGML_METAL_MM_Q8_R4_DISABLE") != nullptr;
+                nr0 = N_R0_ID_Q8_0;
+                suffix = "_r4";
+                if (r4_disabled) {
+                    nr0 = N_R0_Q8_0;
+                    suffix = "";
+                }
+                smem = 32*sizeof(float)*nr0;
             } break;
         case GGML_TYPE_MXFP4:
             {
@@ -1466,6 +1472,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 
     const char * infix = use_tensor ? "_tensor" : "";
     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+
     snprintf(base, 256, "kernel_mul_mm_id%s_%s_%s%s", infix, ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
     snprintf(name, 256, "%s_bci=%d_wide=%d", base, bc_inp, wide);
 
@@ -1552,8 +1559,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_Q8_0:
             {
                 nsg = N_SG_Q8_0;
-                nr0 = N_R0_Q8_0;
-                smem = 32*sizeof(float)*N_R0_Q8_0;
+                static const bool r4_disabled = getenv("GGML_METAL_MM_Q8_R4_DISABLE") != nullptr;
+                nr0 = N_R0_ID_Q8_0;
+                suffix = "_r4";
+                if (r4_disabled) {
+                    nr0 = N_R0_Q8_0;
+                    suffix = "";
+                }
+                smem = 32*sizeof(float)*nr0;
             } break;
         case GGML_TYPE_MXFP4:
             {

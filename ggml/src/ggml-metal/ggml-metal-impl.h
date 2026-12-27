@@ -109,6 +109,7 @@
 #define N_R0_ID_Q4_K   4
 #define N_R0_ID_Q5_K   4
 #define N_R0_ID_Q6_K   4
+#define N_R0_ID_Q8_0   4 // Q8_0 mat-vec: four weight rows per threadgroup reuse the activation load and reduction
 #define N_R0_ID_IQ4_XS 4
 #define N_R0_ID_SHORT_MAX 1024
 
