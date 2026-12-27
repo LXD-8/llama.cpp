@@ -2041,6 +2041,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
+        // A single-head MoE MTP layer has one autoregressive draft position and the later
+        // positions are usually rejected. Use one draft token by default (like the matching
+        // Qwen4 tuning), while leaving an explicit --spec-draft-n-max intact.
+        if (n_mtp_layers == 1 && !this->params.n_max_explicit && this->params.n_max == 3 &&
+                llama_model_n_expert(llama_get_model(ctx_dft)) > 0) {
+            this->params.n_max = 1;
+            SPC_INF("%s", "single-head MoE MTP: capping the default draft length to 1\n");
+        }
+
         SPC_TRC("%s", "adding speculative implementation 'draft-mtp'\n");
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
