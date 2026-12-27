@@ -2,7 +2,7 @@
 
 [English](#llamacpp-metal-optimizations-for-apple-m5-nax-for-every-model-and-weight-format) | [中文](#apple-m5nax上的-llamacpp-metal-优化面向各种模型与量化格式)
 
-This project optimizes the Metal backend of llama.cpp on Apple M5, with the goal that every kind of model (dense, MoE, different attention structures) and every weight format runs close to the hardware limit of the machine. It covers prompt processing (prefill), decode, speculative decoding (MTP / DFlash), concurrency, short prompts, start-up and the multi-turn conversation cache. All changes are based on upstream `master` at `b13733+2` (`fd36a77cf9f29`, 956 commits after 28148b5f06): 25 code commits — 22 performance changes, one per change (H3, H5 and H3b are one commit), the zero-budget fallback of S1, and two follow-up fixes for the b13728 rebase — each performance change can be switched off on its own.
+This project optimizes the Metal backend of llama.cpp on Apple M5, with the goal that every kind of model (dense, MoE, different attention structures) and every weight format runs close to the hardware limit of the machine. It covers prompt processing (prefill), decode, speculative decoding (MTP / DFlash), concurrency, short prompts, start-up and the multi-turn conversation cache. All changes are based on upstream `master` at `b13733+2` (`fd36a77cf9f29`, 956 commits after 28148b5f06): 26 code commits — 23 performance changes, one per change (H3, H5 and H3b are one commit), the zero-budget fallback of S1, two follow-up fixes for the b13728 rebase, and the Q8_0 mat-vec row block — each performance change can be switched off on its own.
 
 The table compares all changes on with upstream and oMLX (M5 Max, full power, server end to end, streaming client, temperature 0; oMLX with its INT8 prefill on, KV quantization off on both sides):
 
@@ -13,7 +13,7 @@ The table compares all changes on with upstream and oMLX (M5 Max, full power, se
 
 The "speculative decode" column: Qwen uses the MTP head inside the model file (`--spec-type draft-mtp --spec-draft-n-max 3`), gemma the DFlash draft model from the same ggml-org repository (`--spec-type draft-dflash`); oMLX uses the models' own MTP heads for both.
 
-Scope: 25 code commits, 33 files, +3262 / -127. The 22 performance changes account for +3199 / -126, and the two b13728 follow-up fixes add +7 / -0. 23 are in the engine (mostly `ggml/src/ggml-metal/`, one line in `common/`, test cases added under `tests/test-backend-ops/`), 2 in the built-in Web UI (`tools/ui`, the interface of Llama.app; S1 and its zero-budget fallback, the latter also touching `common/chat` and the server). The NAX kernels are only used on devices with the Metal tensor API (by default M5 / A19 and newer); other devices keep the upstream paths. Except for formats that have no switch of their own (NVFP4 / TQ1_0), every engine change can be switched off with an environment variable for A/B testing.
+Scope: 26 code commits, 33 files, +3294 / -131. The 23 performance changes account for +3231 / -130, and the two b13728 follow-up fixes add +7 / -0. 24 are in the engine (mostly `ggml/src/ggml-metal/`, one line in `common/`, test cases added under `tests/test-backend-ops/`), 2 in the built-in Web UI (`tools/ui`, the interface of Llama.app; S1 and its zero-budget fallback, the latter also touching `common/chat` and the server). The NAX kernels are only used on devices with the Metal tensor API (by default M5 / A19 and newer); other devices keep the upstream paths. Except for formats that have no switch of their own (NVFP4 / TQ1_0), every engine change can be switched off with an environment variable for A/B testing.
 
 Models measured end to end against upstream and oMLX: Qwen3.8-27B Q5_K_M (dense, GDN + full attention, q5_K / q6_K) and gemma-4-26B-A4B Q4_0 (MoE, 8 of 128 experts, with head size 512 global attention layers). Measured against upstream with llama-bench (section 3.3): Qwen3.6-35B-A3B Q4_K_M (MoE, 8 of 256 experts, GDN + full attention), Qwen3.8-Flash-Next UD-IQ4_XS (MoE, 10 of 512 experts, GDN + full attention, 12 query heads per KV head; iq3_xxs / iq4_xs / q5_0 / iq4_nl experts) and gemma-4-31B Q4_0 (dense, with head size 512 global attention layers). The other weight formats were checked numerically with `test-backend-ops` and timed at kernel level on synthetic weights (section 7).
 
@@ -90,9 +90,10 @@ In branch order, one commit per change (H3, H5 and H3b are one commit). The "For
 | A5b | `9e548d899aec` | The fused GLU writes the activations into the mat-mat result (memory race fix) | +14 / -26 | as A3 | `GGML_METAL_GLU_MM_DISABLE` |
 | A10 | `683ce8365b73` | BF16 prefill attention at head size 512 / 576 (more than 32 queries) yields to the tensor kernel | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
 | H3 / H5 / H3b | `63e30c7c2922` | One commit. H3: query heads that share a KV head packed into one NAX attention tile (decode, speculative verify; head size 128-512). H5: the same for quantized K/V caches. H3b: up to 8 tiles of 16 rows, row blocks, runtime KV split count. Also reads K/V through the `kv_rows` lists (section 6.5) | +536 / -56 | - (F16 / BF16 K/V); q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl caches | `GGML_METAL_FA_GQA_DISABLE`, `GGML_METAL_FA_GQA_Q_DISABLE` |
-| | | **Total (optimization commits)** | **+3255 / -127** | | |
+| Q8-4R | `3ecbdd6e5ae6` | Four weight rows per threadgroup in the Q8_0 dense and `MUL_MAT_ID` mat-vec | +32 / -4 | Q8_0 | `GGML_METAL_MM_Q8_R4_DISABLE` |
+| | | **Total (optimization commits)** | **+3287 / -131** | | |
 
-The b13728 rebase also carries two correctness follow-ups that are not performance changes; together with them all 25 code commits are +3262 / -127:
+The b13728 rebase also carries two correctness follow-ups that are not performance changes; together with them the then-25 code commits were +3262 / -127, and the Q8_0 row block adds +32 / -4:
 
 - `6a11902ec0495` removes the unguarded duplicate explicit instantiation of `kernel_flash_attn_ext_nax_bf16_dk512_dv512`; the instance inside `#if defined(GGML_METAL_HAS_BF16)` remains.
 - `3183a8df69424` makes `ggml_metal_op_gated_delta_net_use_lpr()` return false when pending-token replay is present (`op->src[6] != nullptr`), so replay after a rejected MTP draft uses the upstream 32-lane GDN kernel while A4 stays on ordinary prefill and single-token decode.
@@ -522,7 +523,16 @@ Shapes: gemma-4 gate_up (8 of 128 experts, K = 2816, N = 1408) and down (K = 704
 
 ### 7.4 Bandwidth of the decode mat-vec (single token)
 
-The mat-muls of single-token decode are bandwidth bound, and the existing mat-vec kernels are already close to the sustainable bandwidth for each format: f16 about 545 GB/s, q4_K 528, q8_0 524, q5_K 501-531, q6_K 507-520 (same session, synthetic weights). Tuning the q5_K / q6_K kernel parameters gave at most +0.9%, so the single-token path is unchanged.
+The mat-muls of single-token decode are bandwidth bound, and the existing mat-vec kernels are already close to the sustainable bandwidth for each format: f16 about 545 GB/s, q4_K 528, q8_0 524, q5_K 501-531, q6_K 507-520 (same session, synthetic weights). Tuning the q5_K / q6_K kernel parameters gave at most +0.9%, so the single-token path was left unchanged in that round; the later Q8_0 row-block change is measured in section 7.5.
+
+### 7.5 Qwen4-35B-A3B Q8_0: row-block mat-vec and launch tuning (2026-12-28)
+
+Measured on the same M5 Max with `/Users/li/models/Qwen4-35B-A3B-GGUF` (Q8_0 main shards + `mtp-Qwen4-35B-A3B-Q8_0.gguf`), `-fa on`, at `3ecbdd6e5a` (the Q8_0 row-block commit). GPU clocks drift by up to about 25% between idle and sustained runs, so every A/B below alternated old/new or ubatch sizes at least three times and uses the median.
+
+- **Q8_0 mat-vec row block.** The dense and `MUL_MAT_ID` Q8_0 mat-vecs now process four weight rows per threadgroup (`N_R0_ID_Q8_0 = 4`; previously two). This reuses each activation load and reduction across four rows instead of two. `GGML_METAL_MM_Q8_R4_DISABLE=1` restores the two-row kernel. In three alternating runs, plain decode (`-p 0 -n 128 -b 2048 -ub 512/2048`) went **82.72 → 84.29 t/s (+1.9%)**. In the MTP server (`-np 1 -c 8192 -b 2048 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 3`), old/new alternated twice with identical acceptance (novel 0.27711, mean length 1.83; echo 0.684, mean length 3.04): **novel 70.3 → 74.3 t/s (+5.7%)**, **echo 117.2 → 121.7 t/s (+3.9%)**.
+- **Prefill ubatch.** `llama-bench -p 2048 -n 0 -b 2048` improved from **2342.8 t/s at `-ub 512` to 2972.5 t/s at `-ub 2048` (+26.9%)**. With `-p 8192 -b 4096`, `-ub 2048` vs `-ub 4096` gave 2210.8/2437.3 vs 2372.4/2496.3 t/s in the two test orders (+2.4% to +7.3%). `common`'s default fit already raises an unset ubatch up to 2048 when memory allows; `llama-bench` defaults to 512 and needs the flag explicitly. Use `-b 4096 -ub 4096` only for long prompts where unified memory has room.
+- **MTP draft length.** With the same server and two standard prompts, decode was **novel 89.5 / 82.0 / 74.3 t/s** and **echo 105.2 / 112.8 / 121.7 t/s** for `--spec-draft-n-max 1/2/3`. Creative text favors one draft; exact copying favors three. `--spec-draft-p-min` 0.1 / 0.5 / 0.8 did not beat those points, and the default `n_max=3` was kept. Choose per workload, or use `2` as the compromise.
+- **Checks.** Targeted `test-backend-ops -b MTL0` Q8_0 cases: `MUL_MAT` 256/256 and `MUL_MAT_ID` 151/151 passed. The full `MUL_MAT_ID` run also reports 33 `f8_e4m3` failures in paths not touched by this change.
 
 ## 8. Implementation of the kept changes
 
@@ -628,7 +638,7 @@ build/bin/llama-server -m gemma-4-26B-A4B-it-Q4_0.gguf -fa on -np 4 -kvu --spec-
 
 ## About the code
 
-This document describes every change but does not explain the source line by line; the code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `master` at `b13733+2` (`fd36a77cf9f29`, 956 commits after 28148b5f06), 25 code commits (22 performance changes, the zero-budget fallback of S1, and two b13728 follow-up fixes), one commit per performance change (H3, H5 and H3b are one commit), each of which can be switched off on its own. If you are considering adopting any of these optimizations, I am happy to submit a PR or to provide the code in any other form that suits you. English is not my native language; for a long text like this one, the Chinese version is the original and AI translated it into English.
+This document describes every change but does not explain the source line by line; the code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `master` at `b13733+2` (`fd36a77cf9f29`, 956 commits after 28148b5f06), 26 code commits (23 performance changes, the zero-budget fallback of S1, two b13728 follow-up fixes, and the Q8_0 mat-vec row block), one commit per performance change (H3, H5 and H3b are one commit), each of which can be switched off on its own. If you are considering adopting any of these optimizations, I am happy to submit a PR or to provide the code in any other form that suits you. English is not my native language; for a long text like this one, the Chinese version is the original and AI translated it into English.
 
 ---
 
@@ -638,7 +648,7 @@ This document describes every change but does not explain the source line by lin
 
 中文为原文，英文版由 AI 基于中文版翻译。/ The Chinese version is the original; the English version is an AI translation of it.
 
-本项目优化 llama.cpp 的 Metal 后端在 Apple M5 上的性能，目标是让各种模型（稠密、MoE、不同注意力结构）和各种量化格式都基本达到这台机器的硬件上限。范围包括提示处理（预填充）、解码、投机解码（MTP / DFlash）、并发、短提示、启动和多轮对话缓存。全部改动基于上游 `master` 的 `b13733+2`（`fd36a77cf9f29`，即 `28148b5f06` 之后 956 个提交）：25 个代码提交——22 项性能改动，每项改动一个提交（H3、H5 与 H3b 合为一个提交），加上 S1 的零预算回退，以及为 b13728 rebase 补的两处后续修复——每项性能改动都可以单独关闭。
+本项目优化 llama.cpp 的 Metal 后端在 Apple M5 上的性能，目标是让各种模型（稠密、MoE、不同注意力结构）和各种量化格式都基本达到这台机器的硬件上限。范围包括提示处理（预填充）、解码、投机解码（MTP / DFlash）、并发、短提示、启动和多轮对话缓存。全部改动基于上游 `master` 的 `b13733+2`（`fd36a77cf9f29`，即 `28148b5f06` 之后 956 个提交）：26 个代码提交——23 项性能改动，每项改动一个提交（H3、H5 与 H3b 合为一个提交），加上 S1 的零预算回退、为 b13728 rebase 补的两处后续修复，以及 Q8_0 mat-vec 的行块优化——每项性能改动都可以单独关闭。
 
 下表是全部改动开启时、与上游和 oMLX 的对比（M5 Max，满功率，服务器端到端，流式客户端，temperature 0；oMLX 开启其 INT8 预填充，两边都关闭 KV 量化）：
 
@@ -649,7 +659,7 @@ This document describes every change but does not explain the source line by lin
 
 "投机解码"一列：Qwen 用模型内置的 MTP 头（`--spec-type draft-mtp --spec-draft-n-max 3`），gemma 用 ggml-org 同一仓库提供的 DFlash 草稿模型（`--spec-type draft-dflash`）；oMLX 两者都用模型自带的 MTP 头。
 
-范围：25 个代码提交，33 个文件，+3262 / -127。其中 22 项性能改动为 +3199 / -126，b13728 的两处后续修复净增 7 行。23 个在引擎（以 `ggml/src/ggml-metal/` 为主，`common/` 一行，测试用例加在 `tests/test-backend-ops/` 下），2 个在内置 Web UI（`tools/ui`，即 Llama.app 的界面；S1 及其零预算回退，后者还改动 `common/chat` 与服务器）。NAX 内核只在支持 Metal tensor API 的设备上生效（默认为 M5 / A19 及更新的芯片），其他设备保持上游路径。除 NVFP4 / TQ1_0 这类格式本身没有单独开关外，每项引擎改动都可以用环境变量关闭，便于 A/B 测试。
+范围：26 个代码提交，33 个文件，+3294 / -131。其中 23 项性能改动为 +3231 / -130，b13728 的两处后续修复净增 7 行。24 个在引擎（以 `ggml/src/ggml-metal/` 为主，`common/` 一行，测试用例加在 `tests/test-backend-ops/` 下），2 个在内置 Web UI（`tools/ui`，即 Llama.app 的界面；S1 及其零预算回退，后者还改动 `common/chat` 与服务器）。NAX 内核只在支持 Metal tensor API 的设备上生效（默认为 M5 / A19 及更新的芯片），其他设备保持上游路径。除 NVFP4 / TQ1_0 这类格式本身没有单独开关外，每项引擎改动都可以用环境变量关闭，便于 A/B 测试。
 
 与上游及 oMLX 做了端到端对比的模型：Qwen3.8-27B Q5_K_M（稠密，GDN + 全注意力，q5_K / q6_K）、gemma-4-26B-A4B Q4_0（MoE，128 专家选 8，含 head size 512 的全局注意力层）。用 llama-bench 与上游对比的模型（第 3.3 节）：Qwen3.6-35B-A3B Q4_K_M（MoE，256 专家选 8，GDN + 全注意力）、Qwen3.8-Flash-Next UD-IQ4_XS（MoE，512 专家选 10，GDN + 全注意力，每 KV 头 12 个 query 头；专家为 iq3_xxs / iq4_xs / q5_0 / iq4_nl）、gemma-4-31B Q4_0（稠密，含 head size 512 的全局注意力层）。其余量化格式用 `test-backend-ops` 做了数值校验，并在合成权重上做了内核级计时（第 7 节）。
 
@@ -726,9 +736,10 @@ M5 这一代在每个 GPU 核心里加入了矩阵单元（NAX，通过 Metal te
 | A5b | `9e548d899aec` | 融合 GLU 把激活写进 mat-mat 自己的结果（修内存竞争） | +14 / -26 | 同 A3 | `GGML_METAL_GLU_MM_DISABLE` |
 | A10 | `683ce8365b73` | BF16 + head size 512 / 576 的大 batch 预填充让回 tensor 内核 | +5 / -2 | BF16 | `GGML_METAL_FA_NAX_BF16_DISABLE` |
 | H3 / H5 / H3b | `63e30c7c2922` | 一个提交。H3：共享 KV 头的 query 头打包进一个 NAX 注意力 tile（解码、投机解码验证；head size 128-512）。H5：同样用于量化 K/V 缓存。H3b：最多 8 个 16 行 tile、行块、运行期 KV 份数。也能通过 `kv_rows` 列表读 K/V（第 6.5 节） | +536 / -56 | -（F16 / BF16 K/V）；q4_0 / q4_1 / q5_0 / q5_1 / q8_0 / iq4_nl 缓存 | `GGML_METAL_FA_GQA_DISABLE`、`GGML_METAL_FA_GQA_Q_DISABLE` |
-| | | **合计（优化提交）** | **+3255 / -127** | | |
+| Q8-4R | `3ecbdd6e5ae6` | 稠密与 `MUL_MAT_ID` 的 Q8_0 mat-vec 每线程组处理 4 行权重 | +32 / -4 | Q8_0 | `GGML_METAL_MM_Q8_R4_DISABLE` |
+| | | **合计（优化提交）** | **+3287 / -131** | | |
 
-b13728 rebase 还包含两处不属于性能改动的正确性修复；连同它们，全部 25 个代码提交共 +3262 / -127：
+b13728 rebase 还包含两处不属于性能改动的正确性修复；连同它们，当时的 25 个代码提交共 +3262 / -127，Q8_0 行块优化另增加 +32 / -4：
 
 - `6a11902ec0495` 删除未加守卫的重复 `kernel_flash_attn_ext_nax_bf16_dk512_dv512` 显式实例化，保留 `#if defined(GGML_METAL_HAS_BF16)` 内的那一份。
 - `3183a8df69424` 让 `ggml_metal_op_gated_delta_net_use_lpr()` 在存在 pending-token replay 输入（`op->src[6] != nullptr`）时返回 false；MTP 拒绝草稿后的 replay 因此走上游 32-lane GDN 内核，A4 仍用于普通预填充与单 token 解码。
@@ -1158,7 +1169,16 @@ S2-c 依赖 S2-a：清零会触碰页面，缓冲区就不再是"新的"，所�
 
 ### 7.4 解码 mat-vec 的带宽（单 token）
 
-单 token 解码的矩阵乘受带宽限制，原有的 mat-vec 内核在各格式上已接近可持续带宽：f16 约 545 GB/s，q4_K 528，q8_0 524，q5_K 501-531，q6_K 507-520（同一场次，合成权重）。q5_K / q6_K 的内核参数调优最多只有 +0.9%，所以单 token 路径没有改动。
+单 token 解码的矩阵乘受带宽限制，原有的 mat-vec 内核在各格式上已接近可持续带宽：f16 约 545 GB/s，q4_K 528，q8_0 524，q5_K 501-531，q6_K 507-520（同一场次，合成权重）。q5_K / q6_K 的内核参数调优最多只有 +0.9%，所以那一轮没有改动单 token 路径；后来的 Q8_0 行块优化见第 7.5 节。
+
+### 7.5 Qwen4-35B-A3B Q8_0：行块 mat-vec 与启动参数调优（2026-12-28）
+
+测量环境同上，使用 `/Users/li/models/Qwen4-35B-A3B-GGUF`（Q8_0 主分片 + `mtp-Qwen4-35B-A3B-Q8_0.gguf`），`-fa on`，代码为 `3ecbdd6e5a`（Q8_0 行块提交）。GPU 频率在空闲与持续负载之间会漂移最多约 25%，所以下面的 A/B 都至少交替三轮并取中位数。
+
+- **Q8_0 mat-vec 行块。** 稠密 `MUL_MAT` 与 `MUL_MAT_ID` 的 Q8_0 mat-vec 现在每线程组处理 4 行权重（`N_R0_ID_Q8_0 = 4`，原为 2 行），一次激活加载与归约供四行复用。`GGML_METAL_MM_Q8_R4_DISABLE=1` 可恢复两行内核。三轮交替测得普通解码（`-p 0 -n 128 -b 2048 -ub 512/2048`）从 **82.72 提升到 84.29 t/s（+1.9%）**；MTP 服务器（`-np 1 -c 8192 -b 2048 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 3`）新旧各交替两次、接受率相同（novel 0.27711，平均长度 1.83；echo 0.684，平均长度 3.04）：**novel 70.3 → 74.3 t/s（+5.7%）**，**echo 117.2 → 121.7 t/s（+3.9%）**。
+- **预填充 ubatch。** `llama-bench -p 2048 -n 0 -b 2048` 从 **`-ub 512` 的 2342.8 t/s 提升到 `-ub 2048` 的 2972.5 t/s（+26.9%）**。`-p 8192 -b 4096` 下，`-ub 2048` 与 `-ub 4096` 按两种顺序测得 2210.8/2437.3 对 2372.4/2496.3 t/s（+2.4%～+7.3%）。`common` 的默认 fit 会在内存允许时把未显式指定的 ubatch 自动提高到最多 2048；`llama-bench` 默认是 512，需要显式指定。只有在长提示且统一内存有余量时才建议用 `-b 4096 -ub 4096`。
+- **MTP 草稿长度。** 同一服务器、两种标准提示下，`--spec-draft-n-max 1/2/3` 的解码速度为 **novel 89.5 / 82.0 / 74.3 t/s**，**echo 105.2 / 112.8 / 121.7 t/s**。创作类文本用一个草稿更快，精确复制用三个更快。`--spec-draft-p-min` 取 0.1 / 0.5 / 0.8 都没有超过这些点，因此保留默认 `n_max=3`；可以按工作负载选择，或以 2 折中。
+- **检查。** `test-backend-ops -b MTL0` 的定向 Q8_0 用例：`MUL_MAT` 256/256、`MUL_MAT_ID` 151/151 通过。完整 `MUL_MAT_ID` 运行还报告 33 个 `f8_e4m3` 失败，位于本次未改动的路径。
 
 ## 8. 保留项的实现
 
@@ -1264,4 +1284,4 @@ build/bin/llama-server -m gemma-4-26B-A4B-it-Q4_0.gguf -fa on -np 4 -kvu --spec-
 
 ## 关于代码
 
-本文档描述每项改动，但不逐行解释源码；代码在 `LXD-8/llama.cpp` 的 `metal-m5` 分支，基于上游 `master` 的 `b13733+2`（`fd36a77cf9f29`，即 `28148b5f06` 之后 956 个提交），25 个代码提交（22 项性能改动、S1 的零预算回退，以及两处 b13728 后续修复），每项性能改动一个提交（H3、H5 与 H3b 合为一个），各自可以单独关闭。如果你考虑采用其中的某项优化，我很乐意提交 PR 或以你方便的其他形式提供代码。英语不是我的母语，像本文这样的长文，我以中文为原文，再由 AI 翻译成英文。
+本文档描述每项改动，但不逐行解释源码；代码在 `LXD-8/llama.cpp` 的 `metal-m5` 分支，基于上游 `master` 的 `b13733+2`（`fd36a77cf9f29`，即 `28148b5f06` 之后 956 个提交），26 个代码提交（23 项性能改动、S1 的零预算回退、两处 b13728 后续修复，以及 Q8_0 mat-vec 的行块优化），每项性能改动一个提交（H3、H5 与 H3b 合为一个），各自可以单独关闭。如果你考虑采用其中的某项优化，我很乐意提交 PR 或以你方便的其他形式提供代码。英语不是我的母语，像本文这样的长文，我以中文为原文，再由 AI 翻译成英文。
