@@ -26,6 +26,8 @@ All changes on, compared with upstream and oMLX (full power, server end to end; 
 
 **Follow-up implementation round:** a direct-Q8_0 int8 dense kernel passed all Q8_0 tests but regressed pp2048 by about 10% (2,857 vs 3,173 t/s), so it was reverted. Single-head MoE MTP now defaults to one draft token unless `--spec-draft-n-max` is explicit (`d53c8e959c`): novel 86.0 vs 69.7 t/s, echo 101.7 vs 114.0 t/s against explicit `n_max=3`. A Q4_0 shadow `output.weight` sidecar for MTP gave a further roughly 2.7-4.1% novel and 2.4-4.0% echo gain in consistent A/B pairs, with one throughput outlier; it remains an optional local asset. See [section 7.7](metal-m5.md#77-follow-up-implementation-round-mtp-auto-cap-and-q4_0-shadow-head-2026-12-28).
 
+**Metal QSA KV row lists:** the Metal backend now implements `ggml_internal_top_k_rows` (`1dc7996a7b`), so Qwen4's QSA selection uses row lists instead of the dense mask. All 57 backend cases pass. Prefill medians versus `LLAMA_KV_ROWS_DISABLE=1`: 4K 2,227.1 vs 2,311.9 t/s (-3.7%), 8K 2,624.1 vs 2,579.9 t/s (+1.7%), 32K 2,090.5 vs 1,999.6 t/s (+4.5%). Use the environment switch for short-context dense-mask behavior. See [section 7.8](metal-m5.md#78-metal-top_k_rows-and-qwen4-kv-row-lists-2026-12-28).
+
 ## Changes
 
 | # | Change | Main effect |
@@ -108,6 +110,8 @@ The code is on the `metal-m5` branch of `LXD-8/llama.cpp`, based on upstream `ma
 **借鉴 Splash 的后续（2026-12-28）：** 把本机 `incoai/Qwen4-35B-A3B-DFlash2` 检查点转换为 `dflash2-Qwen4-35B-A3B-BF16.gguf`，供 llama.cpp 现有的 `draft-dflash2` 驱动使用。同一 Qwen4 Q8_0 提示下，实测最佳的混合配置是 MTP `n_max=1` + `ngram-simple`（`size_n=3, size_m=20`）：**novel 91.2 t/s、echo 283.6 t/s**，而纯 MTP `n_max=3` 为 74.3 / 121.7；DFlash2 `n_max=4` 单独为 79.1 / 140.2。echo 主要受益于提示查找且对提示内容敏感；那一轮没有改源码默认值。Splash 的预填充领先主要来自持久化直接 int8 权重平面与 int8 MoE gate/up，不是 ANE 或 ubatch；这些尚未移植。详见[第 7.6 节](metal-m5.md#76-借鉴-splash-的后续调研投机查找与-qwen4-发现2026-12-28)。
 
 **后续实现轮次：** 直接读取 Q8_0 码的 int8 稠密内核通过了全部 Q8_0 测试，但 pp2048 倒退约 10%（2,857 对 3,173 t/s），已回退。单头 MoE MTP 现在默认只使用一个草稿 token，除非显式传入 `--spec-draft-n-max`（`d53c8e959c`）：novel 86.0 对 69.7 t/s，echo 101.7 对 114.0 t/s（对照显式 `n_max=3`）。MTP 的 Q4_0 shadow `output.weight` sidecar 在一致 A/B 对照中再提升约 2.7%~4.1%（novel）和 2.4%~4.0%（echo），另有一次吞吐异常值；它仍是可选的本地文件。详见[第 7.7 节](metal-m5.md#77-后续实现轮次mtp-自动上限与-q4_0-shadow-head2026-12-28)。
+
+**Metal QSA KV row-list：** Metal 后端现在实现了 `ggml_internal_top_k_rows`（`1dc7996a7b`），Qwen4 的 QSA 选择因此使用 row-list，不再使用稠密 mask。57 个后端用例全部通过。prefill 中位数对比 `LLAMA_KV_ROWS_DISABLE=1`：4K 2,227.1 对 2,311.9 t/s（-3.7%），8K 2,624.1 对 2,579.9 t/s（+1.7%），32K 2,090.5 对 1,999.6 t/s（+4.5%）。短上下文需要稠密 mask 行为时仍可使用该环境变量。详见[第 7.8 节](metal-m5.md#78-metal-top_k_rows-与-qwen4-kv-row-list2026-12-28)。
 
 ## 改动
 

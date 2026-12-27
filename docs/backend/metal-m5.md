@@ -559,7 +559,23 @@ The single-head MoE MTP default is now capped at one draft token (`d53c8e959c`).
 
 A Q4_0 shadow output head was also tested offline, without source changes. A new sidecar `/Users/li/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-head-Q4_0.gguf` keeps the MTP weights at Q8_0 but changes `output.weight` to Q4_0 (1.6 GB versus 1.9 GB). It was made with `llama-quantize --allow-requantize --output-tensor-type q4_0 --token-embedding-type q8_0 mtp-Qwen4-35B-A3B-Q8_0.gguf <new> Q8_0`. The target model remains Q8_0. At default MTP `n_max=1`, the shadow-head runs gave a median of 89.7/103.4 t/s versus 87.0/101.4 t/s without it (novel +2.7-4.1%, echo +2.4-4.0% in the three consistent old/new pairs); a fourth run had a 52.4 t/s novel outlier with the same acceptance count, treated as system/clock noise. Draft acceptance rose slightly (novel 0.5875 to 0.6076, echo 0.8613 to 0.8750). This is an optional local artifact, not a default.
 
-The MoE Q8_0 int8 kernel and Metal `ggml_internal_top_k_rows` were investigated but not implemented: both need new kernels and broader validation. The dense experiment shows that removing the weight transform alone is not a win at large M; MoE int8 is more plausible because each expert has only about 64 entries at ubatch 2048, but its expected end-to-end gain is uncertain.
+The MoE Q8_0 int8 kernel and Metal `ggml_internal_top_k_rows` were investigated in this round and not implemented then. The dense experiment shows that removing the weight transform alone is not a win at large M; MoE int8 is more plausible because each expert has only about 64 entries at ubatch 2048, but its expected end-to-end gain is uncertain. The top_k_rows part was implemented in the next round, see section 7.8.
+
+### 7.8 Metal `top_k_rows` and Qwen4 KV row lists (2026-12-28)
+
+The Metal backend now implements the internal `ggml_internal_top_k_rows` op used by Qwen4's QSA selection. The implementation mirrors the CPU/CUDA semantics: `n_group == 1` produces the pick-sorted list or mask with pick slots preserved, while `n_group > 1` groups rows, builds a per-pick row bitmap and emits each live pick once in pick-index order, followed by each row's extra cells and padding. It supports I32 lists and F16/F32 masks, all optional `score`/`blocks`/`extra` inputs, arbitrary output row strides, and `n_group` values 1 to 32. Temporary storage is appended to the op allocation (the backend allocator now allows custom ops to expand); the grouped path uses a per-group bitmap and the single-row path a per-row pick buffer.
+
+`test-backend-ops -b MTL0 -o ggml_internal_top_k_rows` passes all 57 cases, including the Qwen4 QSA shapes at 4K/32K/128K, duplicate and dead picks, partial groups, optional inputs, and F16/F32 masks. Qwen4 startup with `-fa on` now logs `Flash Attention over K/V rows enabled` instead of falling back to the dense mask.
+
+The measurable benefit depends on context length. On the same model and configuration (`-b 2048 -ub 2048 -fa on`, llama-bench, two repetitions, two orderings), prefill medians were:
+
+| context | row-list enabled | `LLAMA_KV_ROWS_DISABLE=1` (dense mask) | change |
+|---:|---:|---:|---:|
+| 4K | 2,227.1 t/s | 2,311.9 t/s | -3.7% |
+| 8K | 2,624.1 t/s | 2,579.9 t/s | +1.7% |
+| 32K | 2,090.5 t/s | 1,999.6 t/s | +4.5% |
+
+The 4K regression follows the row-list mask shape: for `n_group = 8` the list is 18,432 cells wide against a 4K dense mask, so the row-list path is a clear win for long contexts but not for short prefill. `LLAMA_KV_ROWS_DISABLE=1` remains the switch for dense-mask behavior. The 8K difference is noisy; the 32K result is consistent across all four comparisons.
 
 ## 8. Implementation of the kept changes
 
@@ -1232,7 +1248,23 @@ Splash 1.9.2 是独立运行时，不是可直接搬入的 `ggml-metal` 内核�
 
 还离线测试了 Q4_0 shadow output head，没有改动源码。新 sidecar `/Users/li/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-head-Q4_0.gguf` 保留 MTP 权重的 Q8_0，只把 `output.weight` 改成 Q4_0（1.6 GB 对 1.9 GB）。生成命令为 `llama-quantize --allow-requantize --output-tensor-type q4_0 --token-embedding-type q8_0 mtp-Qwen4-35B-A3B-Q8_0.gguf <new> Q8_0`。目标模型仍是 Q8_0。默认 MTP `n_max=1` 下，带 shadow head 的对照中位数为 89.7/103.4 t/s，不带时为 87.0/101.4 t/s（三组一致的新旧对照里 novel +2.7%~4.1%，echo +2.4%~4.0%）；另一次运行的 novel 出现 52.4 t/s 异常值，但接受计数相同，按系统/时钟噪声处理。草稿接受率略有上升（novel 0.5875→0.6076，echo 0.8613→0.8750）。这是可选的本地文件，不是默认配置。
 
-MoE Q8_0 int8 内核和 Metal `ggml_internal_top_k_rows` 已经调研但尚未实现：两者都需要新内核和更大范围的验证。稠密实验说明，单靠省去权重变换在大 M 时并不能获益；MoE int8 更值得尝试，因为 ubatch 2048 时每个专家平均只有约 64 个 entries，但端到端收益仍不确定。
+MoE Q8_0 int8 内核和 Metal `ggml_internal_top_k_rows` 在这一轮完成了调研但尚未实现。稠密实验说明，单靠省去权重变换在大 M 时并不能获益；MoE int8 更值得尝试，因为 ubatch 2048 时每个专家平均只有约 64 个 entries，但端到端收益仍不确定。其中 top_k_rows 已在下一轮实现，见第 7.8 节。
+
+### 7.8 Metal `top_k_rows` 与 Qwen4 KV row-list（2026-12-28）
+
+Metal 后端现在实现了 Qwen4 QSA 选择使用的内部 op `ggml_internal_top_k_rows`。实现遵循 CPU/CUDA 语义：`n_group == 1` 时按 pick 索引排序并保留 pick 槽位；`n_group > 1` 时按组建立每个 pick 的行位图，按 pick 索引升序输出每个 live pick 一次，再写各行的 extra cells 和 padding。支持 I32 列表与 F16/F32 mask、全部可选 `score`/`blocks`/`extra` 输入、任意输出行 stride，以及 `n_group` 1 到 32。临时缓冲追加到 op 分配中（后端分配器现在允许自定义 op 扩容）；分组路径使用每组位图，单行路径使用每行 picks 缓冲。
+
+`test-backend-ops -b MTL0 -o ggml_internal_top_k_rows` 的 57 个用例全部通过，包括 4K/32K/128K 的 Qwen4 QSA 形状、重复与 dead picks、不完整分组、可选输入和 F16/F32 mask。Qwen4 以 `-fa on` 启动时日志现在显示 `Flash Attention over K/V rows enabled`，不再回退到稠密 mask。
+
+收益随上下文长度变化。同一模型和参数（`-b 2048 -ub 2048 -fa on`，llama-bench，两次重复、两种顺序）的 prefill 中位数为：
+
+| 上下文 | 启用 row-list | `LLAMA_KV_ROWS_DISABLE=1`（dense mask） | 变化 |
+|---:|---:|---:|---:|
+| 4K | 2,227.1 t/s | 2,311.9 t/s | -3.7% |
+| 8K | 2,624.1 t/s | 2,579.9 t/s | +1.7% |
+| 32K | 2,090.5 t/s | 1,999.6 t/s | +4.5% |
+
+4K 回退来自 row-list mask 的形状：`n_group = 8` 时列表宽 18,432 cells，而 4K 稠密 mask 只有 4K；因此 row-list 在长上下文明显获益，但短 prefill 不适合。`LLAMA_KV_ROWS_DISABLE=1` 仍是切回 dense mask 的开关。8K 的差异有噪声；32K 的四组对照方向一致。
 
 ## 8. 保留项的实现
 
