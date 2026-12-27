@@ -2314,6 +2314,14 @@ bool ggml_metal_op_gated_delta_net_use_lpr(const ggml_tensor * op) {
         return false;
     }
 
+    // The replay path (pending tokens after rejected speculative drafts) has
+    // different state/keep semantics and is not covered by the LPR kernel's
+    // verification.  Keep replay on the long-standing upstream GDN kernel;
+    // ordinary prefill and single-token decode keep the LPR path.
+    if (op->src[6] != nullptr) {
+        return false;
+    }
+
     const int64_t S_v = op->src[2]->ne[0];
 
     return (S_v == 64 || S_v == 128 || S_v == 256) &&
