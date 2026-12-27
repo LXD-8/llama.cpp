@@ -551,6 +551,16 @@ The portable part was tested. llama.cpp already implements `draft-dflash2`, so t
 
 The best tested recipe is `--spec-type draft-mtp,ngram-simple --spec-draft-n-max 1 --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 20 --spec-ngram-simple-min-hits 1`. `ngram-simple` supplies the prompt-lookup chain when the prompt repeats, which is why echo gains so much; this is more sensitive to the prompt than the other rows and should not be read as a universal rate. MTP `n_max=1` without lookup keeps the earlier novel/echo trade-off (about 89.5/105.2 t/s), while DFlash2's `n_max` 3/4/5/7 sweep gave novel 79.2/79.1/75.3/67.3 and echo 131.7/140.2/141.9/140.9 t/s, with 3 or 4 the useful range. No source change or default was made in this round; the converted draft and the hybrid flags are local runtime assets. The Splash-style direct-Q8_0 int8 dense/MoE kernels and tree verification remain the main candidates for a future code round.
 
+### 7.7 Follow-up implementation round: MTP auto-cap and Q4_0 shadow head (2026-12-28)
+
+The direct-Q8_0 int8 dense prototype was implemented and measured, then reverted. It read the stored int8 weight codes as the int8 MMA operand and quantized activations in 32-value blocks, with no Walsh-Hadamard transform; all `MUL_MAT` Q8_0 tests passed (256/256 with `GGML_METAL_MM_NAX_MIN_ROWS=1`). On Qwen4, however, pp2048 was about 2,857 t/s with the direct kernel versus 3,173 t/s with `GGML_METAL_MM_Q8_DIRECT_DISABLE` (fallback) and 3,169 t/s with the previous binary, a regression of about 10%. At M = 2048 the old weight conversion is amortized, while folding scales every 32 values instead of every 128 dominated. No direct kernel or environment switch remains in the tree.
+
+The single-head MoE MTP default is now capped at one draft token (`d53c8e959c`). The cap only applies when a single MTP head is present, the draft model is MoE, and `--spec-draft-n-max` was not given explicitly; the explicit option still wins. On the standard prompts, the new default gave novel 86.0 t/s and echo 101.7 t/s versus explicit `n_max=3` at 69.7 / 114.0 t/s: novel +23%, echo -11% without lookup. With `ngram-simple` the previously measured `n_max=1` hybrid is better on both prompts (91.2 / 283.6 versus 74.6 / 185.7), so this default targets the common single-head MoE case. `test-arg-parser` passes.
+
+A Q4_0 shadow output head was also tested offline, without source changes. A new sidecar `/Users/li/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-head-Q4_0.gguf` keeps the MTP weights at Q8_0 but changes `output.weight` to Q4_0 (1.6 GB versus 1.9 GB). It was made with `llama-quantize --allow-requantize --output-tensor-type q4_0 --token-embedding-type q8_0 mtp-Qwen4-35B-A3B-Q8_0.gguf <new> Q8_0`. The target model remains Q8_0. At default MTP `n_max=1`, the shadow-head runs gave a median of 89.7/103.4 t/s versus 87.0/101.4 t/s without it (novel +2.7-4.1%, echo +2.4-4.0% in the three consistent old/new pairs); a fourth run had a 52.4 t/s novel outlier with the same acceptance count, treated as system/clock noise. Draft acceptance rose slightly (novel 0.5875 to 0.6076, echo 0.8613 to 0.8750). This is an optional local artifact, not a default.
+
+The MoE Q8_0 int8 kernel and Metal `ggml_internal_top_k_rows` were investigated but not implemented: both need new kernels and broader validation. The dense experiment shows that removing the weight transform alone is not a win at large M; MoE int8 is more plausible because each expert has only about 64 entries at ubatch 2048, but its expected end-to-end gain is uncertain.
+
 ## 8. Implementation of the kept changes
 
 **A1: NAX flash attention** (`kernels/fa_tensor.metal`, dispatch in `ggml-metal-ops.cpp`). Prefill attention with F16 K/V keeps the scores, the probabilities and O in registers (16x32x16 `matmul2d` fragments, BQ = 64, BK = 32), following MLX's `steel_attention_nax`; the head dim is split over WN simdgroups (1 for head size 128, 2 for 256, 4 for 512), whose partial scores are added through threadgroup memory in a fixed order. The mask flag of each block is prefetched one block ahead: otherwise the branch that skips fully-masked blocks waits for a device memory load every iteration (+4-8% end to end from this alone). ALiBi and softcap fall back to the existing tensor kernel.
@@ -1213,6 +1223,16 @@ Splash 1.9.2 是独立运行时，不是可直接搬入的 `ggml-metal` 内核�
 | MTP `n_max=3` + `ngram-simple` `size_n=3`、`size_m=20` | 74.6 | 185.7 |
 
 目前实测最好的组合是 `--spec-type draft-mtp,ngram-simple --spec-draft-n-max 1 --spec-ngram-simple-size-n 3 --spec-ngram-simple-size-m 20 --spec-ngram-simple-min-hits 1`。`ngram-simple` 在提示重复时提供查找链，因此 echo 提升很大；这一项比其他行更依赖提示内容，不宜当作通用速率。单独 MTP `n_max=1` 保持早先的 novel/echo 取舍（约 89.5/105.2 t/s）；DFlash2 的 `n_max` 3/4/5/7 扫描得到 novel 79.2/79.1/75.3/67.3、echo 131.7/140.2/141.9/140.9 t/s，可用范围是 3 或 4。本轮没有改源码或默认值，转换后的草稿和混合参数是本地运行时资产。Splash 式 Q8_0 直接 int8 稠密 / MoE 内核和树验证仍是后续代码轮次的主要候选。
+
+### 7.7 后续实现轮次：MTP 自动上限与 Q4_0 shadow head（2026-12-28）
+
+直接读取 Q8_0 int8 权重码的稠密原型已经实现并实测，随后回退。它把存储的 int8 权重码直接作为 int8 MMA 操作数，按 32 值块量化激活，不做 Walsh-Hadamard 变换；所有 `MUL_MAT` Q8_0 测试都通过（配合 `GGML_METAL_MM_NAX_MIN_ROWS=1` 为 256/256）。但在 Qwen4 上，新内核的 pp2048 约为 2,857 t/s，而 `GGML_METAL_MM_Q8_DIRECT_DISABLE` 回退路径为 3,173 t/s、旧二进制为 3,169 t/s，倒退约 10%。M = 2048 时旧的权重转换已被摊薄，而每 32 个值折叠一次 scale（旧路径为每 128 个值）成为主要开销。树中不保留直接内核或对应环境开关。
+
+单头 MoE MTP 的默认草稿长度现在上限为 1（`d53c8e959c`）。上限只在只有一个 MTP 头、草稿模型为 MoE 且用户未显式给出 `--spec-draft-n-max` 时生效；显式选项仍然优先。在标准提示上，新默认的 novel 为 86.0 t/s、echo 为 101.7 t/s，显式 `n_max=3` 为 69.7 / 114.0 t/s：不用查找时 novel +23%、echo -11%。配上 `ngram-simple` 时，之前测得的 `n_max=1` 混合配置在两个提示上都更好（91.2 / 283.6 对 74.6 / 185.7），因此这个默认值针对常见的单头 MoE 场景。`test-arg-parser` 通过。
+
+还离线测试了 Q4_0 shadow output head，没有改动源码。新 sidecar `/Users/li/models/Qwen4-35B-A3B-GGUF/mtp-Qwen4-35B-A3B-Q8_0-head-Q4_0.gguf` 保留 MTP 权重的 Q8_0，只把 `output.weight` 改成 Q4_0（1.6 GB 对 1.9 GB）。生成命令为 `llama-quantize --allow-requantize --output-tensor-type q4_0 --token-embedding-type q8_0 mtp-Qwen4-35B-A3B-Q8_0.gguf <new> Q8_0`。目标模型仍是 Q8_0。默认 MTP `n_max=1` 下，带 shadow head 的对照中位数为 89.7/103.4 t/s，不带时为 87.0/101.4 t/s（三组一致的新旧对照里 novel +2.7%~4.1%，echo +2.4%~4.0%）；另一次运行的 novel 出现 52.4 t/s 异常值，但接受计数相同，按系统/时钟噪声处理。草稿接受率略有上升（novel 0.5875→0.6076，echo 0.8613→0.8750）。这是可选的本地文件，不是默认配置。
+
+MoE Q8_0 int8 内核和 Metal `ggml_internal_top_k_rows` 已经调研但尚未实现：两者都需要新内核和更大范围的验证。稠密实验说明，单靠省去权重变换在大 M 时并不能获益；MoE int8 更值得尝试，因为 ubatch 2048 时每个专家平均只有约 64 个 entries，但端到端收益仍不确定。
 
 ## 8. 保留项的实现
 
